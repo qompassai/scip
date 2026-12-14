@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/scip-core", "crates/scip-mcp"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,30 @@
+[package]
+name = "scip-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "scip - SCIP code intelligence as an MCP stdio server (index, definitions, references, symbols) on the fleet rmcp pin, modern era only."
+readme = "../../README.md"
+
+[dependencies]
+# rmcp is pinned to the fleet version (D-113 standardization): one
+# protocol era only (2026-07-28), era guard in src/guard.rs.
+rmcp = { version = "=3.8.0", default-features = false, features = ["server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+scip-core = { path = "../scip-core" }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true
+
+# The installed binary is `scip` (fleet /opt/<name>/bin/<name>
+# shape); the package is scip-mcp because crates.io's bare `scip`
+# is the SCIP protobuf bindings crate.
+[[bin]]
+name = "scip"
+path = "src/main.rs"
