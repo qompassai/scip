@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly SCIP index freshness reconcile
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=scip-index-reconcile.service
+
+[Install]
+WantedBy=timers.target

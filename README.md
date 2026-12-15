@@ -1,6 +1,6 @@
 # scip — SCIP code intelligence as an MCP server
 
-`ai.qompass/scip` · version 0.1.0 · Apache-2.0
+`ai.qompass/scip` · version 0.2.0 · Apache-2.0
 
 An MCP stdio server (Rust, rmcp, modern protocol era **2026-07-28**
 only) that turns the estate's SCIP indexers into an agent surface:
@@ -29,7 +29,7 @@ Indexing group:
 | Tool | Contract |
 |---|---|
 | `scip_index` | Index a tree with the installed indexers. Writes `.scip/index-<language>.scip` + `.scip/index-meta.json` inside the tree (the store; see below). Per-indexer deadline `deadline_secs` (default 600, max 3600). Reports per-language documents/symbols/definitions/occurrences, durations, and failures — a language that fails never fails the others. |
-| `scip_index_status` | The build record plus freshness: the tree's current fingerprint (file count, bytes, newest mtime, git HEAD) compared with the build's. Read-only. |
+| `scip_index_status` | The build record plus freshness: the tree's current fingerprint (file count, bytes, newest mtime, git HEAD) compared with the build's, extended (0.2.0) with the content-addressed store's tree-hash verdict — `indexed_tree_hash` vs the current HEAD tree hash, `freshness_verdict` FRESH/STALE/NONE, `index_age_secs`. Read-only. Every query response also carries an `index_freshness` block with the same verdict: a stale index is never presented as current. |
 
 Query group (all read-only, all answer from the stored index):
 
@@ -60,6 +60,53 @@ touched) and reports that act plus whether the tracked `.gitignore`
 already names the store, in its result. Deleting `.scip/` deletes
 the index; re-running `scip_index` rebuilds it.
 
+## Freshness: the content-addressed store (0.2.0)
+
+Phase B adds the freshness machinery (`scip_core::fresh` + the
+`scip-fresh` CLI). A central store (default
+`~/.local/share/scip-index-store`, override `SCIP_INDEX_STORE`)
+holds, per repo, one entry per git tree hash:
+`<owner>/<repo>/<tree-hash>/` with `index-<indexer>.scip` per
+indexer, the primary index as `index.scip`, and `manifest.json`
+(remote URL, mirror path, tree + commit hashes, generation
+time, per-indexer binary/version/sha256/bytes, recipe version).
+Generation is keyed by `git rev-parse HEAD^{tree}`: an entry
+that already exists and verifies is reported `current` and
+never regenerated; only a new tree generates.
+
+`scip-fresh` commands (all print one JSON document):
+`ensure` (generate-if-stale; broker-aware — a busy broker or a
+merge-tier off-main hook defers with a pending marker instead
+of contending), `status` (current vs indexed tree hash,
+FRESH/STALE/NONE verdict, index age, per-indexer coverage),
+`install-hooks` / `uninstall-hooks` (idempotent, marker-delimited
+blocks in post-commit / post-merge / post-checkout; the hooks
+detach and can never fail or delay a git operation), `sweep`
+(the reconcile pass: registry + store population + mirror
+trees), and `indexers` (the registry and a repo's coverage).
+On each generation the entry is registered in bloch via
+`bloch editrecord` (id `scip-index-<owner>-<repo>-<tree12>`).
+A systemd user timer (`deploy/systemd/scip-index-reconcile.*`,
+hourly, mirroring bloch's reconcile) runs the sweep under the
+primo heavy broker via `deploy/scip-index-sweep.sh`.
+
+Tiered policy (defaults in code, overridable in
+`<store-root>/policy.json`): per-commit indexing only for small
+workspaces — workspace member count ≤ 8 OR total `.rs` LOC
+≤ 50k; larger repos are merge-tier (hooks defer off-main,
+the sweep applies merge-tier to all).
+
+Indexer coverage mirrors diver's set and is configuration,
+not code, wherever an indexer shares the emit-`index.scip`
+pattern: the registry (built-ins, overridable by
+`<store-root>/indexers.json` or `SCIP_FRESH_INDEXERS`) routes
+by extension — lua/go/ruby/clang/java delegate to the wired
+`index_tree` machinery; Rust is a generic argv-template entry
+(`rust-analyzer scip {tree} --output {out}`, or `scip-rust`
+via `SCIP_RUST_BIN`). Adding another generic indexer is a
+registry edit; only a family whose CLI cannot emit
+`index.scip` through an argv template would need code.
+
 ## Indexers
 
 | Language | Binary (default) | Override env | Notes |
@@ -69,6 +116,7 @@ the index; re-running `scip_index` rebuilds it.
 | Ruby | `~/.local/bin/scip-ruby` | `SCIP_RUBY_BIN` | Expects a Bundler project at the root. |
 | C/C++ | `~/.local/bin/scip-clang` | `SCIP_CLANG_BIN` | Requires `compile_commands.json` at the root or in `build/`; without one the language is reported unattemptable, not failed silently. |
 | Java | `~/.local/bin/scip-java` | `SCIP_JAVA_BIN` | Requires `pom.xml` or `build.gradle*` at the root; drives the project's build tool. |
+| Rust | `rust-analyzer` (PATH) | `SCIP_RUST_BIN` | Freshness-store generation only (0.2.0): a generic registry entry running `rust-analyzer scip`; point `SCIP_RUST_BIN` at `scip-rust` where that is the installed route. Not part of the per-tree `scip_index` language set. |
 
 Indexers run as bounded subprocesses: argv only (never a shell),
 stdout/stderr drained into bounded buffers, a hard deadline with
@@ -99,7 +147,11 @@ unsupported-version error. Tool failures of valid calls return
   invocation, the store and its freshness metadata.
 - `crates/scip-mcp` — the rmcp surface: era guard, the raw-tools
   handler (`src/tools.json` is the served surface, as data), the
-  binary.
+  `scip` binary, and the `scip-fresh` freshness CLI.
+- `crates/scip-core/src/fresh.rs` — the content-addressed index
+  store, indexer registry, tier policy, hooks, and sweep core.
+- `deploy/` — the sweep script and the systemd user units for
+  the hourly freshness reconcile.
 - `server.json` + `.well-known/agent-card.json` — the provisioning
   pair (D-1605/D-1607); `crates/scip-mcp/tests/manifest_agreement.rs`
   holds the join invariant by test.

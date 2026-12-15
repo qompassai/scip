@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod fresh;
 pub mod index;
 pub mod indexer;
 pub mod model;

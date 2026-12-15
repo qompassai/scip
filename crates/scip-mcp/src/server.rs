@@ -179,6 +179,22 @@ fn mtime_nanos(metadata: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+/// The freshness block every index-consuming response carries:
+/// the tree hash of the index actually used and, when HEAD's
+/// tree differs, a STALE verdict (Phase B) — a stale index is
+/// never presented as current.
+fn freshness_block(tree: &Path) -> Value {
+    match scip_core::fresh::freshness_status(tree, &scip_core::fresh::store_root()) {
+        Ok(status) => json!({
+            "indexed_tree_hash": status.indexed_tree_hash,
+            "current_tree_hash": status.current_tree_hash,
+            "verdict": status.verdict,
+            "index_age_secs": status.index_age_secs,
+        }),
+        Err(error) => json!({"verdict": "NONE", "detail": error.to_string()}),
+    }
+}
+
 /// The scip MCP server: indexer paths resolved at startup, plus a
 /// stamp-keyed cache of loaded tree indexes (indexes are immutable
 /// between rebuilds, and a rebuild changes the stamp).
@@ -278,6 +294,7 @@ impl ScipServer {
             deadline,
         ) {
             Ok(report) => json_result(&json!({
+                "index_freshness": freshness_block(Path::new(&params.tree)),
                 "tree": report.tree,
                 "store": report.store,
                 "git_exclude_updated": report.git_exclude_updated,
@@ -296,7 +313,16 @@ impl ScipServer {
         };
         match index_status(Path::new(&params.tree)) {
             Ok(status) => match serde_json::to_value(&status) {
-                Ok(value) => json_result(&value),
+                Ok(mut value) => {
+                    // Phase B: extend (never replace) the status
+                    // with the tree-hash freshness verdict.
+                    let block = freshness_block(Path::new(&params.tree));
+                    value["freshness_verdict"] = block["verdict"].clone();
+                    value["indexed_tree_hash"] = block["indexed_tree_hash"].clone();
+                    value["current_tree_hash"] = block["current_tree_hash"].clone();
+                    value["index_age_secs"] = block["index_age_secs"].clone();
+                    json_result(&value)
+                }
                 Err(error) => text_result(format!("cannot render status: {error}"), true),
             },
             Err(error) => error_result(&error),
@@ -320,6 +346,7 @@ impl ScipServer {
         let definitions = index.find_definitions(&symbols, params.file.as_deref());
         let info = symbols.first().and_then(|symbol| index.symbol_info(symbol));
         json_result(&json!({
+            "index_freshness": freshness_block(Path::new(&params.tree)),
             "symbols": symbols,
             "info": info,
             "definitions": definitions,
@@ -353,6 +380,7 @@ impl ScipServer {
                     })
                     .collect();
                 return json_result(&json!({
+                    "index_freshness": freshness_block(Path::new(&params.tree)),
                     "ambiguous": true,
                     "candidates": described,
                     "note": "the name resolves to more than one symbol; re-call with an exact symbol",
@@ -372,6 +400,7 @@ impl ScipServer {
             page_offset(params.offset),
         );
         json_result(&json!({
+            "index_freshness": freshness_block(Path::new(&params.tree)),
             "symbol": symbol,
             "total": total,
             "offset": page_offset(params.offset),
@@ -425,6 +454,7 @@ impl ScipServer {
             })
             .collect();
         json_result(&json!({
+            "index_freshness": freshness_block(Path::new(&params.tree)),
             "file": params.file,
             "total": entries.len(),
             "symbols": entries,
@@ -449,6 +479,7 @@ impl ScipServer {
         let offset = page_offset(params.offset);
         let (total, page) = index.search_symbols(&params.query, page_size(params.limit), offset);
         json_result(&json!({
+            "index_freshness": freshness_block(Path::new(&params.tree)),
             "query": params.query,
             "total": total,
             "offset": offset,

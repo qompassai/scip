@@ -1,0 +1,7 @@
+[Unit]
+Description=SCIP index freshness reconcile (content-addressed store)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/pax/heavy-broker/run_brokered.sh --job-id scip-index-reconcile --class cpu --peak-gb 12 --max-attempts 40 --sleep-s 30 -- %h/.local/share/scip-index-store/scip-index-sweep.sh

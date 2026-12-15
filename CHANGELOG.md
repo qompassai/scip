@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 — 2026-12-15
+
+Phase B: the freshness machinery. Content-addressed index
+store keyed by git tree hash (`~/.local/share/scip-index-store`)
+with per-indexer manifests; `scip-fresh` CLI (`ensure`,
+`status`, `install-hooks`/`uninstall-hooks`, `sweep`,
+`indexers`); git hooks that refresh detached and can never
+fail a git operation; an hourly brokered reconcile sweep
+(systemd user timer); bloch editrecord registration per
+generation; tiered policy (per-commit only for small
+workspaces: members ≤ 8 OR `.rs` LOC ≤ 50k). Indexer coverage
+is registry-driven and mirrors diver's set (lua, go, ruby,
+clang, java) plus a generic Rust route (rust-analyzer /
+scip-rust); new emit-`index.scip` indexers join by config.
+MCP: `scip_index_status` extended with tree-hash freshness
+(`freshness_verdict`, `indexed_tree_hash`, `current_tree_hash`,
+`index_age_secs`); every query response carries an
+`index_freshness` block. Tool surface unchanged (7 tools).
+
+
 ## 0.1.0 — 2026-12-14
 
 First release. Seven tools over the fleet rmcp pin (modern era
