@@ -10,6 +10,10 @@
 //! The tree-sitter structural layer (2026-12-15) adds
 //! `ts-census` (compute-or-refresh one repo's structural
 //! census) and `ts-census-diff` (its longitudinal diff).
+//! The fidelity follow-ups (2026-12-15) add `backfill`:
+//! supply the indexer sections an existing store entry lacks
+//! (an indexer adopted after the entry was generated), in
+//! place, with the event recorded in the entry's manifest.
 //!
 //! Built for hooks and timers as much as humans: every command
 //! prints one JSON document, `ensure` is fast to no-op, defers
@@ -27,8 +31,8 @@ use scip_core::census::{
     CensusManifest, bloch_census_record, diff_census, ensure_census, read_census,
 };
 use scip_core::fresh::{
-    EnsureOpts, IndexerRegistry, StoreManifest, Via, bloch_record, ensure, freshness_status,
-    install_hooks, repo_identity, store_root, sweep, uninstall_hooks,
+    EnsureOpts, IndexerRegistry, StoreManifest, Via, backfill, bloch_record, ensure,
+    freshness_status, install_hooks, repo_identity, store_root, sweep, uninstall_hooks,
 };
 use scip_core::tscensus::{
     TsCensusManifest, bloch_ts_census_record, diff_ts_census, ensure_ts_census, read_ts_census,
@@ -48,6 +52,7 @@ struct Args {
     to_tree: Option<String>,
     from_file: Option<PathBuf>,
     to_file: Option<PathBuf>,
+    tree: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -64,6 +69,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         to_tree: None,
         from_file: None,
         to_file: None,
+        tree: None,
     };
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
@@ -107,9 +113,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 ));
             }
             "--to-file" => {
-                args.to_file = Some(PathBuf::from(
-                    iter.next().ok_or("--to-file needs a path")?,
-                ));
+                args.to_file = Some(PathBuf::from(iter.next().ok_or("--to-file needs a path")?));
+            }
+            "--tree" => {
+                args.tree = Some(iter.next().ok_or("--tree needs a tree hash")?.clone());
             }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
@@ -131,10 +138,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 fn usage() -> String {
-    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers|census|census-diff|ts-census|ts-census-diff> \
+    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers|census|census-diff|ts-census|ts-census-diff|backfill> \
      [--repo PATH] [--store-root PATH] [--via hook|sweep|manual] [--force] \
      [--deadline-secs N] [--bin PATH] [--no-bloch] \
-     [--from TREE] [--to TREE] [--from-file PATH] [--to-file PATH]"
+     [--from TREE] [--to TREE] [--from-file PATH] [--to-file PATH] [--tree TREE]"
         .to_string()
 }
 
@@ -314,25 +321,19 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
                     .map_err(|error| format!("parse {}: {error}", path.display()))
             };
             let (from, to) = match (&args.from_file, &args.to_file) {
-                (Some(from_file), Some(to_file)) => {
-                    (read_file(from_file)?, read_file(to_file)?)
-                }
+                (Some(from_file), Some(to_file)) => (read_file(from_file)?, read_file(to_file)?),
                 _ => {
                     let identity = repo_identity(&args.repo);
-                    let from_tree = args
-                        .from_tree
-                        .as_deref()
-                        .ok_or("census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
-                    let to_tree = args
-                        .to_tree
-                        .as_deref()
-                        .ok_or("census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
-                    let from = read_census(&root, &identity, from_tree).ok_or_else(|| {
-                        format!("no census in the store for tree {from_tree}")
-                    })?;
-                    let to = read_census(&root, &identity, to_tree).ok_or_else(|| {
-                        format!("no census in the store for tree {to_tree}")
-                    })?;
+                    let from_tree = args.from_tree.as_deref().ok_or(
+                        "census-diff needs --from and --to tree hashes (or --from-file/--to-file)",
+                    )?;
+                    let to_tree = args.to_tree.as_deref().ok_or(
+                        "census-diff needs --from and --to tree hashes (or --from-file/--to-file)",
+                    )?;
+                    let from = read_census(&root, &identity, from_tree)
+                        .ok_or_else(|| format!("no census in the store for tree {from_tree}"))?;
+                    let to = read_census(&root, &identity, to_tree)
+                        .ok_or_else(|| format!("no census in the store for tree {to_tree}"))?;
                     (from, to)
                 }
             };
@@ -393,6 +394,23 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
             let status = freshness_status(&args.repo, &root).map_err(|error| error.to_string())?;
             let value = serde_json::to_value(&status).map_err(|error| error.to_string())?;
             Ok((value, 0))
+        }
+        "backfill" => {
+            let outcome = backfill(&args.repo, &root, args.tree.as_deref(), args.deadline_secs)
+                .map_err(|error| error.to_string())?;
+            let mut value = serde_json::to_value(&outcome).map_err(|error| error.to_string())?;
+            if let Some(manifest) = &outcome.manifest
+                && outcome.action == "backfilled"
+            {
+                let bloch = if args.no_bloch {
+                    "skipped (--no-bloch)".to_string()
+                } else {
+                    register_bloch(manifest)
+                };
+                value["bloch"] = Value::String(bloch);
+            }
+            let code = if outcome.action == "failed" { 1 } else { 0 };
+            Ok((value, code))
         }
         "sweep" => {
             let report = sweep(&root, args.deadline_secs);

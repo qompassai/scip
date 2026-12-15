@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "scip-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "prost",
  "prost-build",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "scip-mcp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rmcp",
  "scip-core",

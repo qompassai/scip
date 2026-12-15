@@ -605,6 +605,20 @@ pub struct ManifestFailure {
     pub detail: String,
 }
 
+/// One backfill event recorded in a manifest: an indexer
+/// section supplied to an existing entry after its original
+/// generation, with its own provenance (the entry's original
+/// generation record is never rewritten).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestBackfill {
+    /// Registry name of the indexer whose section was added.
+    pub indexer: String,
+    /// When the backfill ran, unix seconds.
+    pub backfilled_at_unix: u64,
+    /// The tool version that ran the backfill.
+    pub tool_version: String,
+}
+
 /// A store entry's manifest: the complete build record for one
 /// tree hash of one repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +662,13 @@ pub struct StoreManifest {
     /// comparison), not by this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<ManifestFailure>,
+    /// Backfill events that supplied indexer sections after
+    /// the original generation, in the order they ran. The
+    /// sections they added are ordinary `indexers` records;
+    /// this log is their provenance. Empty for an entry no
+    /// backfill has touched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backfills: Vec<ManifestBackfill>,
 }
 
 impl StoreManifest {
@@ -1534,19 +1555,24 @@ struct Produced {
     source: PathBuf,
 }
 
-/// Generate the store entry for one tree hash. On success the
-/// manifest is returned; on failure a detail string (no indexer
-/// produced anything, or the entry could not be assembled).
-fn generate(
+/// Run the registry's indexers against one tree and collect
+/// what they produce: the production half of `generate`,
+/// shared with `backfill` (which restricts `only` to the
+/// sections an existing entry lacks). Detection is the
+/// registry's own rule — any file with a served extension.
+/// Generic-indexer scratch dirs are left under
+/// `<root>/.scratch` for the caller to clean once the
+/// produced files have been copied out.
+fn produce_indexes(
     repo: &Path,
-    identity: &RepoIdentity,
     root: &Path,
-    tree_hash: &str,
-    commit: &str,
-    opts: &EnsureOpts,
-) -> Result<StoreManifest, String> {
-    let registry = IndexerRegistry::load(root);
+    registry: &IndexerRegistry,
+    only: Option<&[String]>,
+    deadline_secs: u64,
+) -> (Vec<Produced>, Vec<ManifestFailure>) {
     let (by_extension, _, _) = measure_tree(repo);
+    let wanted =
+        |spec: &IndexerSpec| only.is_none_or(|names| names.iter().any(|name| name == &spec.name));
     let detected = |spec: &IndexerSpec| {
         spec.extensions
             .iter()
@@ -1563,12 +1589,12 @@ fn generate(
     let builtin_languages: Vec<Language> = registry
         .indexers
         .iter()
-        .filter(|spec| spec.kind == IndexerKind::Builtin && detected(spec))
+        .filter(|spec| spec.kind == IndexerKind::Builtin && wanted(spec) && detected(spec))
         .filter_map(|spec| Language::from_name(&spec.name))
         .collect();
     if !builtin_languages.is_empty() {
         let paths = IndexerPaths::from_env();
-        match index_tree(repo, Some(&builtin_languages), &paths, opts.deadline_secs) {
+        match index_tree(repo, Some(&builtin_languages), &paths, deadline_secs) {
             Ok(report) => {
                 for outcome in &report.outcomes {
                     if outcome.ok {
@@ -1599,7 +1625,7 @@ fn generate(
     for spec in registry
         .indexers
         .iter()
-        .filter(|spec| spec.kind == IndexerKind::Generic && detected(spec))
+        .filter(|spec| spec.kind == IndexerKind::Generic && wanted(spec) && detected(spec))
     {
         let scratch = scratch_root.join(format!("{}-{}", spec.name, std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -1610,7 +1636,7 @@ fn generate(
             });
             continue;
         }
-        match run_generic_indexer(spec, repo, &scratch, opts.deadline_secs) {
+        match run_generic_indexer(spec, repo, &scratch, deadline_secs) {
             Ok((index_file, binary)) => produced.push(Produced {
                 spec_name: spec.name.clone(),
                 languages: spec.languages.clone(),
@@ -1623,6 +1649,55 @@ fn generate(
             }),
         }
     }
+    (produced, failures)
+}
+
+/// Copy one produced index into an entry assembly dir and
+/// build its manifest record (hash, size, decoded counts).
+fn stage_indexer(
+    temp: &Path,
+    registry: &IndexerRegistry,
+    item: &Produced,
+) -> Result<ManifestIndexer, String> {
+    let file_name = format!("index-{}.scip", item.spec_name);
+    let dest = temp.join(&file_name);
+    std::fs::copy(&item.source, &dest)
+        .map_err(|error| format!("copy {}: {error}", item.spec_name))?;
+    let bytes = std::fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
+    let sha256 = sha256_file(&dest).map_err(|error| format!("hash: {error}"))?;
+    let loaded = crate::TreeIndex::load_file(&dest, &item.spec_name);
+    let spec = registry
+        .indexers
+        .iter()
+        .find(|spec| spec.name == item.spec_name);
+    Ok(ManifestIndexer {
+        name: item.spec_name.clone(),
+        languages: item.languages.clone(),
+        binary: item.binary.clone(),
+        indexer_version: spec
+            .map(|spec| probe_version(spec, &item.binary))
+            .unwrap_or_else(|| "unknown".to_string()),
+        index_file: file_name,
+        sha256,
+        bytes,
+        documents: loaded.as_ref().map(|index| index.document_count()).ok(),
+        symbols: loaded.as_ref().map(|index| index.symbol_count()).ok(),
+    })
+}
+
+/// Generate the store entry for one tree hash. On success the
+/// manifest is returned; on failure a detail string (no indexer
+/// produced anything, or the entry could not be assembled).
+fn generate(
+    repo: &Path,
+    identity: &RepoIdentity,
+    root: &Path,
+    tree_hash: &str,
+    commit: &str,
+    opts: &EnsureOpts,
+) -> Result<StoreManifest, String> {
+    let registry = IndexerRegistry::load(root);
+    let (produced, failures) = produce_indexes(repo, root, &registry, None, opts.deadline_secs);
 
     if produced.is_empty() {
         return Err(format!(
@@ -1648,33 +1723,10 @@ fn generate(
 
     let mut manifest_indexers: Vec<ManifestIndexer> = Vec::new();
     for item in &produced {
-        let file_name = format!("index-{}.scip", item.spec_name);
-        let dest = temp.join(&file_name);
-        std::fs::copy(&item.source, &dest)
-            .map_err(|error| format!("copy {}: {error}", item.spec_name))?;
-        let bytes = std::fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
-        let sha256 = sha256_file(&dest).map_err(|error| format!("hash: {error}"))?;
-        let loaded = crate::TreeIndex::load_file(&dest, &item.spec_name);
-        let spec = registry
-            .indexers
-            .iter()
-            .find(|spec| spec.name == item.spec_name);
-        manifest_indexers.push(ManifestIndexer {
-            name: item.spec_name.clone(),
-            languages: item.languages.clone(),
-            binary: item.binary.clone(),
-            indexer_version: spec
-                .map(|spec| probe_version(spec, &item.binary))
-                .unwrap_or_else(|| "unknown".to_string()),
-            index_file: file_name,
-            sha256,
-            bytes,
-            documents: loaded.as_ref().map(|index| index.document_count()).ok(),
-            symbols: loaded.as_ref().map(|index| index.symbol_count()).ok(),
-        });
+        manifest_indexers.push(stage_indexer(&temp, &registry, item)?);
     }
     // Clean the generic scratch dirs now that files are copied.
-    let _ = std::fs::remove_dir_all(&scratch_root);
+    let _ = std::fs::remove_dir_all(root.join(".scratch"));
 
     let primary = &manifest_indexers[0];
     let primary_dest = temp.join("index.scip");
@@ -1697,6 +1749,7 @@ fn generate(
         index_bytes: primary.bytes,
         indexers: manifest_indexers,
         failures,
+        backfills: Vec::new(),
     };
     write_json_atomic(&temp.join("manifest.json"), &manifest)
         .map_err(|error| format!("manifest: {error}"))?;
@@ -1714,6 +1767,283 @@ fn generate(
     write_json_atomic(&repo_dir.join("latest.json"), &latest)
         .map_err(|error| format!("latest pointer: {error}"))?;
     Ok(manifest)
+}
+
+/// What a `backfill` run did.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackfillOutcome {
+    /// `backfilled` | `already-complete` | `failed`.
+    pub action: String,
+    /// The entry's tree hash, when an entry was addressed.
+    pub tree_hash: Option<String>,
+    /// Indexer sections this run added.
+    pub added: Vec<String>,
+    /// Indexers attempted that failed; the failure is now
+    /// recorded in the entry's manifest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ManifestFailure>,
+    /// Human-readable detail.
+    pub detail: String,
+    /// The entry's manifest after the run, when one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<StoreManifest>,
+}
+
+/// Run a git command in `repo`, discarding its output; the
+/// failure detail names the command.
+fn git_quiet(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("git {} exited {status}", args.join(" ")))
+    }
+}
+
+/// Supply the indexer sections an existing store entry lacks:
+/// the write-once backfill. Store entries are keyed by tree
+/// hash and never regenerated at the same hash, so an indexer
+/// adopted after an entry was generated could never reach it
+/// (the ECC case: a go+rust entry at a tree the registry now
+/// also routes to python). A backfill runs only the missing
+/// indexers against a checkout of the entry's own tree and
+/// augments the entry in place.
+///
+/// Why in-place augmentation preserves the store's integrity:
+/// the entry key is the tree hash — a fact about the input,
+/// not a hash of the entry's contents — and every file in the
+/// entry is sha256-recorded in the manifest, which
+/// `verify_entry` re-checks. The augmented entry assembles
+/// beside the original and swaps in by rename, each added
+/// section hash-recorded like an original, and the manifest
+/// gains a `backfills` provenance record per section while
+/// the original generation fields (timestamp, tool, per-
+/// indexer records) are never rewritten. A superseding-entry
+/// shape was rejected: every consumer resolves entries by
+/// tree hash, so a second directory for one tree would fork
+/// the keying.
+///
+/// Callers run this verb brokered, like generation; it does
+/// no broker gating of its own.
+pub fn backfill(
+    repo: &Path,
+    root: &Path,
+    tree_hash: Option<&str>,
+    deadline_secs: u64,
+) -> Result<BackfillOutcome, CoreError> {
+    let canonical = canonical_tree(repo)?;
+    let identity = repo_identity(&canonical);
+    let failed = |tree: Option<String>, detail: String| BackfillOutcome {
+        action: "failed".to_string(),
+        tree_hash: tree,
+        added: Vec::new(),
+        failures: Vec::new(),
+        detail,
+        manifest: None,
+    };
+    let Some(manifest) = (match tree_hash {
+        Some(tree) => read_manifest(root, &identity, tree),
+        None => newest_entry(root, &identity),
+    }) else {
+        return Ok(failed(
+            tree_hash.map(str::to_string),
+            "no store entry to backfill".to_string(),
+        ));
+    };
+    let registry = IndexerRegistry::load(root);
+    let scratch_root = root.join(".scratch");
+    let checkout = scratch_root.join(format!("backfill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&checkout);
+    if let Err(error) = std::fs::create_dir_all(&scratch_root) {
+        return Ok(failed(
+            Some(manifest.tree_hash.clone()),
+            format!("scratch root: {error}"),
+        ));
+    }
+    let checkout_arg = checkout.display().to_string();
+    if let Err(detail) = git_quiet(
+        &canonical,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &checkout_arg,
+            &manifest.commit_hash,
+        ],
+    ) {
+        let _ = std::fs::remove_dir_all(&checkout);
+        return Ok(failed(Some(manifest.tree_hash.clone()), detail));
+    }
+    let outcome = backfill_at_checkout(
+        &identity,
+        root,
+        &registry,
+        manifest,
+        &checkout,
+        deadline_secs,
+    );
+    // Always deregister the worktree and drop the scratch
+    // dirs this run used (its own, pid-suffixed).
+    let _ = git_quiet(
+        &canonical,
+        &["worktree", "remove", "--force", &checkout_arg],
+    );
+    let _ = git_quiet(&canonical, &["worktree", "prune"]);
+    let _ = std::fs::remove_dir_all(&checkout);
+    for spec in &registry.indexers {
+        let _ = std::fs::remove_dir_all(scratch_root.join(format!(
+            "{}-{}",
+            spec.name,
+            std::process::id()
+        )));
+    }
+    Ok(outcome)
+}
+
+/// The backfill proper, against an already-checked-out tree.
+/// Mutates and persists the entry's manifest on every path
+/// that changes it.
+fn backfill_at_checkout(
+    identity: &RepoIdentity,
+    root: &Path,
+    registry: &IndexerRegistry,
+    mut manifest: StoreManifest,
+    checkout: &Path,
+    deadline_secs: u64,
+) -> BackfillOutcome {
+    let tree_hash = manifest.tree_hash.clone();
+    let failed = |detail: String, manifest: StoreManifest| BackfillOutcome {
+        action: "failed".to_string(),
+        tree_hash: Some(tree_hash.clone()),
+        added: Vec::new(),
+        failures: manifest.failures.clone(),
+        detail,
+        manifest: Some(manifest),
+    };
+    let (by_extension, _, _) = measure_tree(checkout);
+    let present: Vec<String> = manifest
+        .indexers
+        .iter()
+        .map(|indexer| indexer.name.clone())
+        .collect();
+    let missing = missing_indexers(registry, &by_extension, &present);
+    if missing.is_empty() {
+        return BackfillOutcome {
+            action: "already-complete".to_string(),
+            tree_hash: Some(tree_hash),
+            added: Vec::new(),
+            failures: Vec::new(),
+            detail: "entry already carries every detected indexer".to_string(),
+            manifest: Some(manifest),
+        };
+    }
+    let (produced, failures) =
+        produce_indexes(checkout, root, registry, Some(&missing), deadline_secs);
+    // A retried indexer replaces its prior failure record,
+    // whether it now succeeds (record dropped) or fails again
+    // (record refreshed).
+    manifest
+        .failures
+        .retain(|failure| !missing.contains(&failure.indexer));
+    manifest.failures.extend(failures.iter().cloned());
+    if produced.is_empty() {
+        // Nothing supplied: persist the refreshed failure
+        // records so the retry is on the entry's record.
+        let path = entry_dir(root, identity, &tree_hash).join("manifest.json");
+        if let Err(error) = write_json_atomic(&path, &manifest) {
+            return failed(format!("manifest rewrite: {error}"), manifest);
+        }
+        return failed(
+            format!(
+                "no missing indexer produced ({}); failures recorded in the manifest",
+                failures
+                    .iter()
+                    .map(|failure| failure.indexer.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            manifest,
+        );
+    }
+    // Assemble the augmented entry beside the original: every
+    // existing file carried over, the new sections staged in,
+    // then a rename swap.
+    let entry = entry_dir(root, identity, &tree_hash);
+    let repo_dir = repo_store_dir(root, identity);
+    let temp = repo_dir.join(format!(".tmp-backfill-{tree_hash}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let assemble =
+        |manifest: &StoreManifest, temp: &Path| -> Result<(Vec<String>, StoreManifest), String> {
+            std::fs::create_dir_all(temp).map_err(|error| format!("entry temp dir: {error}"))?;
+            let read = std::fs::read_dir(&entry).map_err(|error| format!("read entry: {error}"))?;
+            for item in read.flatten() {
+                let path = item.path();
+                if path.is_file() {
+                    let dest = temp.join(item.file_name());
+                    std::fs::copy(&path, &dest)
+                        .map_err(|error| format!("carry {}: {error}", path.display()))?;
+                }
+            }
+            let mut added: Vec<String> = Vec::new();
+            let mut indexers: Vec<ManifestIndexer> = Vec::new();
+            for item in &produced {
+                indexers.push(stage_indexer(temp, registry, item)?);
+                added.push(item.spec_name.clone());
+            }
+            let mut manifest = manifest.clone();
+            manifest.indexers.extend(indexers);
+            for name in &added {
+                manifest.backfills.push(ManifestBackfill {
+                    indexer: name.clone(),
+                    backfilled_at_unix: now_unix(),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                });
+            }
+            write_json_atomic(&temp.join("manifest.json"), &manifest)
+                .map_err(|error| format!("manifest: {error}"))?;
+            Ok((added, manifest))
+        };
+    let (added, augmented) = match assemble(&manifest, &temp) {
+        Ok(pair) => pair,
+        Err(detail) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            return failed(detail, manifest);
+        }
+    };
+    let aside = repo_dir.join(format!(".old-backfill-{tree_hash}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&aside);
+    if let Err(error) = std::fs::rename(&entry, &aside) {
+        let _ = std::fs::remove_dir_all(&temp);
+        return failed(format!("entry swap (aside): {error}"), manifest);
+    }
+    if let Err(error) = std::fs::rename(&temp, &entry) {
+        let _ = std::fs::rename(&aside, &entry);
+        return failed(format!("entry swap (in): {error}"), manifest);
+    }
+    let _ = std::fs::remove_dir_all(&aside);
+    let mut detail = format!(
+        "backfilled {} indexer(s): {}",
+        added.len(),
+        added.join(", ")
+    );
+    if !failures.is_empty() {
+        detail.push_str(&partial_detail(&failures, &[]));
+    }
+    BackfillOutcome {
+        action: "backfilled".to_string(),
+        tree_hash: Some(tree_hash),
+        added,
+        failures,
+        detail,
+        manifest: Some(augmented),
+    }
 }
 
 /// Resolve a generic spec's binary: env override, else the
@@ -2306,6 +2636,11 @@ pub fn bloch_record(manifest: &StoreManifest) -> (String, Vec<String>, String, S
             "indexer": failure.indexer,
             "detail": failure.detail,
         })).collect::<Vec<_>>(),
+        "backfills": manifest.backfills.iter().map(|backfill| serde_json::json!({
+            "indexer": backfill.indexer,
+            "backfilled_at_unix": backfill.backfilled_at_unix,
+            "tool_version": backfill.tool_version,
+        })).collect::<Vec<_>>(),
         "partial": manifest.is_partial(),
         "recipe_version": manifest.recipe_version,
     }))
@@ -2510,6 +2845,7 @@ mod tests {
             index_bytes: 3,
             indexers: Vec::new(),
             failures: Vec::new(),
+            backfills: Vec::new(),
         };
         let text = serde_json::to_string(&manifest).expect("serialize");
         let back: StoreManifest = serde_json::from_str(&text).expect("parse");
@@ -2553,6 +2889,7 @@ mod tests {
                 symbols: None,
             }],
             failures: Vec::new(),
+            backfills: Vec::new(),
         }
     }
 
@@ -2960,6 +3297,151 @@ mod tests {
         assert!(status.partial);
         assert!(status.failures.is_empty());
         assert_eq!(status.missing_indexers, vec!["late".to_string()]);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_backfill_supplies_missing_section() {
+        // The write-once gap as a fixture: generation under a
+        // one-indexer registry is complete; the registry then
+        // grows a second indexer (the adoption shape), status
+        // reads PARTIAL, and a backfill supplies the missing
+        // section in place — original generation record intact.
+        let (repo, tree) =
+            fixture_repo_files("backfill", &[("a.aaa", "alpha\n"), ("b.bbb", "beta\n")]);
+        let root = fixture_store("backfill");
+        write_registry(
+            &root,
+            vec![fake_spec(
+                "works",
+                "aaa",
+                "/bin/sh",
+                &["-c", "printf fake-index > {out}"],
+            )],
+        );
+        let outcome = ensure(
+            &repo,
+            &root,
+            &EnsureOpts {
+                via: Via::Sweep,
+                force: false,
+                deadline_secs: 30,
+            },
+        )
+        .expect("ensure");
+        assert_eq!(outcome.action, "generated");
+        let generated_at = outcome.manifest.expect("manifest").generated_at_unix;
+        write_registry(
+            &root,
+            vec![
+                fake_spec(
+                    "works",
+                    "aaa",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+                fake_spec(
+                    "late",
+                    "bbb",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+            ],
+        );
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Partial);
+        assert_eq!(status.missing_indexers, vec!["late".to_string()]);
+        let outcome = backfill(&repo, &root, None, 30).expect("backfill");
+        assert_eq!(outcome.action, "backfilled");
+        assert_eq!(outcome.added, vec!["late".to_string()]);
+        let manifest = outcome.manifest.expect("manifest");
+        assert_eq!(manifest.indexers.len(), 2);
+        assert_eq!(manifest.backfills.len(), 1);
+        assert_eq!(manifest.backfills[0].indexer, "late");
+        assert_eq!(manifest.generated_at_unix, generated_at);
+        let canonical = canonical_tree(&repo).expect("canonical");
+        let identity = repo_identity(&canonical);
+        let entry = entry_dir(&root, &identity, &tree);
+        assert!(entry.join("index-late.scip").is_file());
+        assert!(verify_entry(&root, &manifest));
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Fresh);
+        let outcome = backfill(&repo, &root, None, 30).expect("backfill again");
+        assert_eq!(outcome.action, "already-complete");
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_backfill_records_failed_retry() {
+        // The missing indexer fails again on the backfill:
+        // the failure lands in the manifest (the retry is on
+        // the entry's record), and status keeps reading
+        // PARTIAL with the failure named.
+        let (repo, _tree) =
+            fixture_repo_files("backfillfail", &[("a.aaa", "alpha\n"), ("b.bbb", "beta\n")]);
+        let root = fixture_store("backfillfail");
+        write_registry(
+            &root,
+            vec![fake_spec(
+                "works",
+                "aaa",
+                "/bin/sh",
+                &["-c", "printf fake-index > {out}"],
+            )],
+        );
+        let outcome = ensure(
+            &repo,
+            &root,
+            &EnsureOpts {
+                via: Via::Sweep,
+                force: false,
+                deadline_secs: 30,
+            },
+        )
+        .expect("ensure");
+        assert_eq!(outcome.action, "generated");
+        write_registry(
+            &root,
+            vec![
+                fake_spec(
+                    "works",
+                    "aaa",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+                fake_spec("late", "bbb", "/bin/false", &[]),
+            ],
+        );
+        let outcome = backfill(&repo, &root, None, 30).expect("backfill");
+        assert_eq!(outcome.action, "failed");
+        let manifest = outcome.manifest.expect("manifest");
+        assert_eq!(manifest.failures.len(), 1);
+        assert_eq!(manifest.failures[0].indexer, "late");
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Partial);
+        assert_eq!(status.failures.len(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_backfill_without_entry_fails_as_data() {
+        let (repo, _tree) = fixture_repo_files("nobackfill", &[("a.aaa", "alpha\n")]);
+        let root = fixture_store("nobackfill");
+        write_registry(
+            &root,
+            vec![fake_spec(
+                "works",
+                "aaa",
+                "/bin/sh",
+                &["-c", "printf fake-index > {out}"],
+            )],
+        );
+        let outcome = backfill(&repo, &root, None, 30).expect("backfill");
+        assert_eq!(outcome.action, "failed");
+        assert!(outcome.manifest.is_none());
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&root);
     }
