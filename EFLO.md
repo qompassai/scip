@@ -53,3 +53,9 @@ artefact at its install path.
   error `-32022` "Unsupported protocol version",
   `data.supported: [2026-07-28]`.
 - Verdict: **PROBE PASS**.
+- Correction (same day): the `scip-fresh` sha256 above
+  (`e93e1065…`) is superseded by
+  `eb39eb6ba2e08526dd7d81b7551de03e440e857d608f27ffa007925e7e33c913`
+  after the sweep exit-semantics cure (main `46e6b7d`). The
+  `scip` binary is byte-identical (`401bbc26…`); its probe
+  results above stand unchanged.
