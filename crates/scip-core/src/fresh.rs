@@ -1948,10 +1948,22 @@ fn backfill_at_checkout(
         produce_indexes(checkout, root, registry, Some(&missing), deadline_secs);
     // A retried indexer replaces its prior failure record,
     // whether it now succeeds (record dropped) or fails again
-    // (record refreshed).
+    // (record refreshed). The built-in batch runner records a
+    // wholesale failure under the alias `index_tree`, not the
+    // language's spec name, so the alias counts as retried
+    // whenever a built-in spec was.
+    let mut retried = missing.clone();
+    if missing.iter().any(|name| {
+        registry
+            .indexers
+            .iter()
+            .any(|spec| &spec.name == name && spec.kind == IndexerKind::Builtin)
+    }) {
+        retried.push("index_tree".to_string());
+    }
     manifest
         .failures
-        .retain(|failure| !missing.contains(&failure.indexer));
+        .retain(|failure| !retried.contains(&failure.indexer));
     manifest.failures.extend(failures.iter().cloned());
     if produced.is_empty() {
         // Nothing supplied: persist the refreshed failure
