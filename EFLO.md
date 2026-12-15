@@ -25,3 +25,31 @@ artefact at its install path.
   error `-32022` "Unsupported protocol version",
   `data.supported: [2026-07-28]`.
 - Verdict: **PROBE PASS**.
+
+## 0.2.0 — 2026-12-15
+
+- Installed artefacts: `/opt/scip/bin/scip` (sha256
+  `401bbc266b1858d19b667988da5a746a118e912323294c0ead83962b987b80ff`)
+  and `/opt/scip/bin/scip-fresh` (sha256
+  `e93e10654983aa5b6c8cf71733c8d81f185d8f4c50316b37bc2016adee4c6f9f`),
+  byte-identical to the release build from landed main
+  (`708654d`) in a clean worktree; the same pair is installed at
+  the agent card's invocation path
+  (`/home/phaedrus/.local/share/scip/bin/`). Previous binary kept
+  as `scip.bak-20261215-pre-freshness` in both homes.
+- Startup line: `scip 0.2.0 (indexers: lua=/opt/lua-scip/bin/scip-lua, go=/home/phaedrus/.local/bin/scip-go, ruby=/home/phaedrus/.local/bin/scip-ruby, clang=/home/phaedrus/.local/bin/scip-clang, java=/home/phaedrus/.local/bin/scip-java)`.
+- `server/discover` → `resultType: complete`;
+  `_meta` serverInfo `{name: scip, title: Scip, version: 0.2.0}`.
+- `tools/list` → **7 tools** (surface unchanged): `scip_index`,
+  `scip_index_status`, `scip_find_definition`,
+  `scip_find_references`, `scip_symbols_in_file`,
+  `scip_search_symbols`, `scip_document_outline`.
+  `scip_index_status` is extended in place with
+  `freshness_verdict` / `indexed_tree_hash` /
+  `current_tree_hash` / `index_age_secs`; a live probe against a
+  one-commit-behind tree returned `freshness_verdict: STALE`
+  with the indexed and current tree hashes named.
+- Legacy `initialize` (protocolVersion 2025-03-26) → refused:
+  error `-32022` "Unsupported protocol version",
+  `data.supported: [2026-07-28]`.
+- Verdict: **PROBE PASS**.
