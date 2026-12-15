@@ -17,7 +17,11 @@
 //! newest entry actually present. Freshness is a tree-hash
 //! comparison, never a guess: an index whose tree hash
 //! differs from HEAD's is STALE and is never presented as
-//! current.
+//! current. An entry for the current tree that does not cover
+//! every detected indexer — one failed during generation
+//! (recorded in the manifest), or one the registry has since
+//! learned to detect — is PARTIAL and is never presented as
+//! FRESH: partiality is a named verdict, not a footnote.
 //!
 //! Indexers are configuration, not code, wherever they share the
 //! emit-`index.scip` pattern: the registry (built-in defaults,
@@ -588,6 +592,19 @@ pub struct ManifestIndexer {
     pub symbols: Option<usize>,
 }
 
+/// One indexer's failure during a generation: the named
+/// record a partial entry carries so the failure can never be
+/// swallowed by a sibling indexer's success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestFailure {
+    /// Registry name of the indexer that failed (or
+    /// `index_tree` when the built-in batch runner failed
+    /// before per-language outcomes existed).
+    pub indexer: String,
+    /// The failure detail, as reported by the runner.
+    pub detail: String,
+}
+
 /// A store entry's manifest: the complete build record for one
 /// tree hash of one repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,6 +639,23 @@ pub struct StoreManifest {
     pub index_bytes: u64,
     /// One record per indexer that produced an index.
     pub indexers: Vec<ManifestIndexer>,
+    /// Indexers detected for the tree that failed to produce
+    /// an index, recorded by the generation (or by a backfill
+    /// that retried them). Empty for a complete entry.
+    /// Entries written before this field existed deserialize
+    /// with it empty; their completeness against a since-grown
+    /// registry is judged by status (the missing-indexer
+    /// comparison), not by this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ManifestFailure>,
+}
+
+impl StoreManifest {
+    /// Whether the entry's own record names an indexer
+    /// failure: a partial entry, never a complete one.
+    pub fn is_partial(&self) -> bool {
+        !self.failures.is_empty()
+    }
 }
 
 /// The newest-entry pointer beside a repo's tree-hash dirs.
@@ -741,8 +775,14 @@ pub fn tier_for(members: u64, rust_loc: u64, policy: &FreshPolicy) -> Tier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Verdict {
-    /// Indexed tree hash == current HEAD tree hash.
+    /// Indexed tree hash == current HEAD tree hash, and the
+    /// entry covers every detected indexer.
     Fresh,
+    /// Indexed tree hash == current HEAD tree hash, but the
+    /// entry is partial: a detected indexer failed during
+    /// generation, or one the current registry detects is
+    /// absent from the entry.
+    Partial,
     /// An index exists but names a different tree hash.
     Stale,
     /// No index exists for the repo.
@@ -785,6 +825,21 @@ pub struct FreshnessStatus {
     pub indexed_commit: Option<String>,
     /// The verdict.
     pub verdict: Verdict,
+    /// Whether the resolved entry is partial (the `Partial`
+    /// verdict when it is also current): recorded indexer
+    /// failures exist, or a currently-detected indexer is
+    /// absent from the entry.
+    pub partial: bool,
+    /// Indexer failures recorded in the resolved entry's
+    /// manifest, when it carries any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ManifestFailure>,
+    /// Indexers the loaded registry detects in the current
+    /// tree but the current tree's entry does not carry: the
+    /// sections a backfill can supply. Empty unless the
+    /// resolved entry is the current tree's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_indexers: Vec<String>,
     /// Age of the newest entry, seconds, when one exists.
     pub index_age_secs: Option<u64>,
     /// The repo's tier under the loaded policy.
@@ -1042,6 +1097,31 @@ pub fn workspace_members(tree: &Path) -> u64 {
 // Freshness status
 // ---------------------------------------------------------------------------
 
+/// Indexers the registry detects in a measured tree but an
+/// entry does not carry: the registry-growth gap (an indexer
+/// adopted after the entry was generated, or one that failed
+/// and was never retried). Detection is the registry's own
+/// rule — any file with a served extension.
+pub fn missing_indexers(
+    registry: &IndexerRegistry,
+    by_extension: &BTreeMap<String, u64>,
+    present: &[String],
+) -> Vec<String> {
+    registry
+        .indexers
+        .iter()
+        .filter(|spec| {
+            spec.extensions
+                .iter()
+                .map(|ext| by_extension.get(ext).copied().unwrap_or(0))
+                .sum::<u64>()
+                > 0
+        })
+        .filter(|spec| !present.contains(&spec.name))
+        .map(|spec| spec.name.clone())
+        .collect()
+}
+
 /// The freshness status of one repo against the store.
 pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, CoreError> {
     let canonical = canonical_tree(repo)?;
@@ -1069,6 +1149,7 @@ pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, Cor
     let mut indexed_commit: Option<String> = None;
     let mut indexed_at: Option<u64> = None;
     let mut indexed_indexers: Vec<String> = Vec::new();
+    let mut manifest_failures: Vec<ManifestFailure> = Vec::new();
     let current_manifest = current_tree
         .as_deref()
         .and_then(|tree| read_manifest(root, &identity, tree));
@@ -1077,6 +1158,7 @@ pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, Cor
         indexed_tree = Some(manifest.tree_hash.clone());
         indexed_commit = Some(manifest.commit_hash.clone());
         indexed_at = Some(manifest.generated_at_unix);
+        manifest_failures = manifest.failures.clone();
         indexed_indexers = manifest
             .indexers
             .iter()
@@ -1095,7 +1177,24 @@ pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, Cor
             .collect();
     }
 
+    // Partiality is judged only for the current tree's own
+    // entry: a stale entry's gaps are the staleness itself.
+    // A current entry is partial when its manifest records a
+    // failure, or when the registry — possibly grown since
+    // the entry was generated — detects an indexer the entry
+    // does not carry.
+    let is_current = matches!(
+        (&indexed_tree, &current_tree),
+        (Some(indexed), Some(current)) if indexed == current
+    );
+    let missing: Vec<String> = if is_current {
+        missing_indexers(&registry, &by_extension, &indexed_indexers)
+    } else {
+        Vec::new()
+    };
+    let partial = is_current && (!manifest_failures.is_empty() || !missing.is_empty());
     let verdict = match (&indexed_tree, &current_tree) {
+        (Some(indexed), Some(current)) if indexed == current && partial => Verdict::Partial,
         (Some(indexed), Some(current)) if indexed == current => Verdict::Fresh,
         (Some(_), _) => Verdict::Stale,
         (None, _) => Verdict::None,
@@ -1132,6 +1231,9 @@ pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, Cor
         indexed_tree_hash: indexed_tree,
         indexed_commit,
         verdict,
+        partial,
+        failures: manifest_failures,
+        missing_indexers: missing,
         index_age_secs: indexed_at.map(|at| now_unix().saturating_sub(at)),
         tier: tier_for(members, rust_loc, &policy),
         workspace_members: members,
@@ -1197,6 +1299,19 @@ pub struct EnsureOutcome {
     /// generated by this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<StoreManifest>,
+    /// Whether the entry this outcome reports is partial: a
+    /// detected indexer failed during generation, or one the
+    /// current registry detects is absent from the entry. A
+    /// partial entry is never a complete one, on any surface.
+    pub partial: bool,
+    /// Indexer failures recorded in the entry's manifest,
+    /// when it carries any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ManifestFailure>,
+    /// Detected indexers absent from the entry, when any:
+    /// the sections a backfill can supply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_indexers: Vec<String>,
     /// The textual census outcome, when this run generated
     /// or verified an entry (the census rides the index
     /// lifecycle; its failures are data, never `ensure`'s).
@@ -1218,6 +1333,47 @@ pub fn broker_busy() -> bool {
         .is_ok_and(|status| !status.success())
 }
 
+/// An entry's partiality against the loaded registry: the
+/// failures its manifest records, and the detected indexers
+/// it does not carry. Either makes the entry partial.
+fn partiality(
+    repo: &Path,
+    root: &Path,
+    manifest: &StoreManifest,
+) -> (bool, Vec<ManifestFailure>, Vec<String>) {
+    let registry = IndexerRegistry::load(root);
+    let (by_extension, _, _) = measure_tree(repo);
+    let present: Vec<String> = manifest
+        .indexers
+        .iter()
+        .map(|indexer| indexer.name.clone())
+        .collect();
+    let missing = missing_indexers(&registry, &by_extension, &present);
+    let failures = manifest.failures.clone();
+    let partial = !failures.is_empty() || !missing.is_empty();
+    (partial, failures, missing)
+}
+
+/// The detail suffix naming an entry's partiality: every
+/// failure and every absent indexer, by name.
+fn partial_detail(failures: &[ManifestFailure], missing: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !failures.is_empty() {
+        parts.push(format!(
+            "indexer failures recorded: {}",
+            failures
+                .iter()
+                .map(|failure| format!("{} ({})", failure.indexer, failure.detail))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!("indexers absent: {}", missing.join(", ")));
+    }
+    format!("; PARTIAL: {}", parts.join("; "))
+}
+
 /// Generate-if-stale for one repo: the heart of the freshness
 /// machinery. Never fails the caller for an indexer failure —
 /// failures are outcomes, not errors; errors are reserved for
@@ -1232,6 +1388,9 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
             tree_hash: None,
             detail: "not a git repository with a HEAD commit".to_string(),
             manifest: None,
+            partial: false,
+            failures: Vec::new(),
+            missing_indexers: Vec::new(),
             census: None,
         });
     };
@@ -1250,11 +1409,19 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
             &commit,
             opts.deadline_secs,
         );
+        let (partial, failures, missing) = partiality(&canonical, root, &manifest);
+        let mut detail = "index for the current tree hash already exists and verifies".to_string();
+        if partial {
+            detail.push_str(&partial_detail(&failures, &missing));
+        }
         return Ok(EnsureOutcome {
             action: "current".to_string(),
             tree_hash: Some(tree_hash),
-            detail: "index for the current tree hash already exists and verifies".to_string(),
+            detail,
             manifest: Some(manifest),
+            partial,
+            failures,
+            missing_indexers: missing,
             census: Some(census),
         });
     }
@@ -1278,6 +1445,9 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
                 tree_hash: Some(tree_hash),
                 detail: reason,
                 manifest: None,
+                partial: false,
+                failures: Vec::new(),
+                missing_indexers: Vec::new(),
                 census: None,
             });
         }
@@ -1300,6 +1470,9 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
             tree_hash: Some(tree_hash),
             detail: reason.to_string(),
             manifest: None,
+            partial: false,
+            failures: Vec::new(),
+            missing_indexers: Vec::new(),
             census: None,
         });
     }
@@ -1315,20 +1488,28 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
                 &commit,
                 opts.deadline_secs,
             );
+            let (partial, failures, missing) = partiality(&canonical, root, &manifest);
+            let mut detail = format!(
+                "generated with {} indexer(s): {}",
+                manifest.indexers.len(),
+                manifest
+                    .indexers
+                    .iter()
+                    .map(|indexer| indexer.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if partial {
+                detail.push_str(&partial_detail(&failures, &missing));
+            }
             Ok(EnsureOutcome {
                 action: "generated".to_string(),
                 tree_hash: Some(tree_hash),
-                detail: format!(
-                    "generated with {} indexer(s): {}",
-                    manifest.indexers.len(),
-                    manifest
-                        .indexers
-                        .iter()
-                        .map(|indexer| indexer.name.clone())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                detail,
                 manifest: Some(manifest),
+                partial,
+                failures,
+                missing_indexers: missing,
                 census: Some(census),
             })
         }
@@ -1337,6 +1518,9 @@ pub fn ensure(repo: &Path, root: &Path, opts: &EnsureOpts) -> Result<EnsureOutco
             tree_hash: Some(tree_hash),
             detail,
             manifest: None,
+            partial: false,
+            failures: Vec::new(),
+            missing_indexers: Vec::new(),
             census: None,
         }),
     }
@@ -1372,7 +1556,7 @@ fn generate(
     };
 
     let mut produced: Vec<Produced> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures: Vec<ManifestFailure> = Vec::new();
 
     // Built-in indexers delegate to index_tree, which fills the
     // per-tree store; their files are staged from there.
@@ -1395,11 +1579,17 @@ fn generate(
                             source: crate::store::index_file_path(repo, outcome.language),
                         });
                     } else if let Some(error) = &outcome.error {
-                        failures.push(format!("{}: {error}", outcome.language.name()));
+                        failures.push(ManifestFailure {
+                            indexer: outcome.language.name().to_string(),
+                            detail: error.clone(),
+                        });
                     }
                 }
             }
-            Err(error) => failures.push(format!("index_tree: {error}")),
+            Err(error) => failures.push(ManifestFailure {
+                indexer: "index_tree".to_string(),
+                detail: error.to_string(),
+            }),
         }
     }
 
@@ -1414,7 +1604,10 @@ fn generate(
         let scratch = scratch_root.join(format!("{}-{}", spec.name, std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         if let Err(error) = std::fs::create_dir_all(&scratch) {
-            failures.push(format!("{}: scratch: {error}", spec.name));
+            failures.push(ManifestFailure {
+                indexer: spec.name.clone(),
+                detail: format!("scratch: {error}"),
+            });
             continue;
         }
         match run_generic_indexer(spec, repo, &scratch, opts.deadline_secs) {
@@ -1424,7 +1617,10 @@ fn generate(
                 binary,
                 source: index_file,
             }),
-            Err(detail) => failures.push(format!("{}: {detail}", spec.name)),
+            Err(detail) => failures.push(ManifestFailure {
+                indexer: spec.name.clone(),
+                detail,
+            }),
         }
     }
 
@@ -1434,7 +1630,11 @@ fn generate(
             if failures.is_empty() {
                 "no indexable language detected".to_string()
             } else {
-                failures.join("; ")
+                failures
+                    .iter()
+                    .map(|failure| format!("{}: {}", failure.indexer, failure.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ")
             }
         ));
     }
@@ -1496,6 +1696,7 @@ fn generate(
         index_sha256: primary.sha256.clone(),
         index_bytes: primary.bytes,
         indexers: manifest_indexers,
+        failures,
     };
     write_json_atomic(&temp.join("manifest.json"), &manifest)
         .map_err(|error| format!("manifest: {error}"))?;
@@ -1911,6 +2112,9 @@ pub struct SweepEntry {
     pub action: String,
     /// Detail.
     pub detail: String,
+    /// Whether the repo's entry is partial (a detected
+    /// indexer failed or is absent).
+    pub partial: bool,
     /// The manifest, when generated by this sweep (the caller
     /// registers these in bloch).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1934,6 +2138,8 @@ pub struct SweepReport {
     pub deferred: usize,
     /// Generations failed.
     pub failed: usize,
+    /// Repos whose entry is partial.
+    pub partial: usize,
     /// Per-repo lines.
     pub entries: Vec<SweepEntry>,
 }
@@ -2002,6 +2208,7 @@ pub fn sweep(root: &Path, deadline_secs: u64) -> SweepReport {
         current: 0,
         deferred: 0,
         failed: 0,
+        partial: 0,
         entries: Vec::new(),
     };
     for repo in population {
@@ -2022,6 +2229,9 @@ pub fn sweep(root: &Path, deadline_secs: u64) -> SweepReport {
                     "deferred" => report.deferred += 1,
                     _ => report.failed += 1,
                 }
+                if outcome.partial {
+                    report.partial += 1;
+                }
                 let census = outcome
                     .census
                     .as_ref()
@@ -2031,6 +2241,7 @@ pub fn sweep(root: &Path, deadline_secs: u64) -> SweepReport {
                     repo_path: repo.display().to_string(),
                     action: outcome.action,
                     detail: outcome.detail,
+                    partial: outcome.partial,
                     manifest: outcome.manifest,
                     census,
                 });
@@ -2041,6 +2252,7 @@ pub fn sweep(root: &Path, deadline_secs: u64) -> SweepReport {
                     repo_path: repo.display().to_string(),
                     action: "failed".to_string(),
                     detail: error.to_string(),
+                    partial: false,
                     manifest: None,
                     census: None,
                 });
@@ -2090,6 +2302,11 @@ pub fn bloch_record(manifest: &StoreManifest) -> (String, Vec<String>, String, S
             "sha256": indexer.sha256,
             "bytes": indexer.bytes,
         })).collect::<Vec<_>>(),
+        "failures": manifest.failures.iter().map(|failure| serde_json::json!({
+            "indexer": failure.indexer,
+            "detail": failure.detail,
+        })).collect::<Vec<_>>(),
+        "partial": manifest.is_partial(),
         "recipe_version": manifest.recipe_version,
     }))
     .expect("bloch answer serializes");
@@ -2292,6 +2509,7 @@ mod tests {
             index_sha256: sha256_hex(b"abc"),
             index_bytes: 3,
             indexers: Vec::new(),
+            failures: Vec::new(),
         };
         let text = serde_json::to_string(&manifest).expect("serialize");
         let back: StoreManifest = serde_json::from_str(&text).expect("parse");
@@ -2334,6 +2552,7 @@ mod tests {
                 documents: None,
                 symbols: None,
             }],
+            failures: Vec::new(),
         }
     }
 
@@ -2535,6 +2754,212 @@ mod tests {
             status.indexed_tree_hash.as_deref(),
             Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
         );
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn fixture_repo_files(tag: &str, files: &[(&str, &str)]) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("scip-fresh-gen-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("repo dir");
+        git_ok(&dir, &["init", "-q", "."]);
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).expect("seed file");
+        }
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(
+            &dir,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let tree = git_ok(&dir, &["rev-parse", "HEAD^{tree}"]);
+        (dir, tree)
+    }
+
+    fn fake_spec(name: &str, ext: &str, binary: &str, args: &[&str]) -> IndexerSpec {
+        IndexerSpec {
+            name: name.to_string(),
+            kind: IndexerKind::Generic,
+            languages: vec![ext.to_string()],
+            extensions: vec![ext.to_string()],
+            binary: Some(binary.to_string()),
+            binary_env: None,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            output: Some(OutputMode::File),
+            version_args: Vec::new(),
+        }
+    }
+
+    fn write_registry(root: &Path, specs: Vec<IndexerSpec>) {
+        let registry = IndexerRegistry {
+            version: 1,
+            indexers: specs,
+        };
+        std::fs::write(
+            root.join("indexers.json"),
+            serde_json::to_string(&registry).expect("registry json"),
+        )
+        .expect("write registry");
+    }
+
+    fn fixture_store(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("scip-fresh-store-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("store root");
+        root
+    }
+
+    #[test]
+    fn ok_partial_generation_records_failures() {
+        // The failure-swallowing defect as a fixture: one
+        // indexer produces, one fails. Before the cure the
+        // failure vanished and the entry read FRESH; now the
+        // manifest records it and every surface names the
+        // entry PARTIAL.
+        let (repo, _tree) =
+            fixture_repo_files("partial", &[("a.aaa", "alpha\n"), ("b.bbb", "beta\n")]);
+        let root = fixture_store("partial");
+        write_registry(
+            &root,
+            vec![
+                fake_spec(
+                    "works",
+                    "aaa",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+                fake_spec("broken", "bbb", "/bin/false", &[]),
+            ],
+        );
+        let outcome = ensure(
+            &repo,
+            &root,
+            &EnsureOpts {
+                via: Via::Sweep,
+                force: false,
+                deadline_secs: 30,
+            },
+        )
+        .expect("ensure");
+        assert_eq!(outcome.action, "generated");
+        assert!(outcome.partial, "outcome must name partiality: {outcome:?}");
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].indexer, "broken");
+        assert!(
+            outcome.detail.contains("PARTIAL"),
+            "detail: {}",
+            outcome.detail
+        );
+        let manifest = outcome.manifest.expect("manifest");
+        assert!(manifest.is_partial());
+        assert_eq!(manifest.indexers.len(), 1);
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Partial);
+        assert!(status.partial);
+        assert_eq!(status.failures.len(), 1);
+        assert_eq!(status.missing_indexers, vec!["broken".to_string()]);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_complete_generation_reads_fresh() {
+        let (repo, _tree) =
+            fixture_repo_files("complete", &[("a.aaa", "alpha\n"), ("b.bbb", "beta\n")]);
+        let root = fixture_store("complete");
+        write_registry(
+            &root,
+            vec![
+                fake_spec(
+                    "works",
+                    "aaa",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+                fake_spec(
+                    "alsoworks",
+                    "bbb",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+            ],
+        );
+        let outcome = ensure(
+            &repo,
+            &root,
+            &EnsureOpts {
+                via: Via::Sweep,
+                force: false,
+                deadline_secs: 30,
+            },
+        )
+        .expect("ensure");
+        assert_eq!(outcome.action, "generated");
+        assert!(!outcome.partial);
+        assert!(outcome.failures.is_empty());
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Fresh);
+        assert!(!status.partial);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_status_partial_for_registry_growth() {
+        // The ECC shape: an entry written before an indexer
+        // was adopted carries no failure record (the field did
+        // not exist), yet status must not call it complete —
+        // the registry now detects an indexer it lacks.
+        let (repo, tree) =
+            fixture_repo_files("growth", &[("a.aaa", "alpha\n"), ("b.bbb", "beta\n")]);
+        let root = fixture_store("growth");
+        write_registry(
+            &root,
+            vec![
+                fake_spec(
+                    "works",
+                    "aaa",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+                fake_spec(
+                    "late",
+                    "bbb",
+                    "/bin/sh",
+                    &["-c", "printf fake-index > {out}"],
+                ),
+            ],
+        );
+        let canonical = canonical_tree(&repo).expect("canonical repo");
+        let identity = repo_identity(&canonical);
+        let mut manifest = fixture_manifest(&identity, &canonical, &tree, 100);
+        manifest.indexers = vec![ManifestIndexer {
+            name: "works".to_string(),
+            languages: vec!["aaa".to_string()],
+            binary: "/bin/sh".to_string(),
+            indexer_version: "unknown".to_string(),
+            index_file: "index-works.scip".to_string(),
+            sha256: sha256_hex(b"abc"),
+            bytes: 3,
+            documents: None,
+            symbols: None,
+        }];
+        write_entry(&root, &manifest);
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Partial);
+        assert!(status.partial);
+        assert!(status.failures.is_empty());
+        assert_eq!(status.missing_indexers, vec!["late".to_string()]);
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&root);
     }
