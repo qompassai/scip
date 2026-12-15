@@ -16,7 +16,14 @@
 //! - Requests outside scip's surface are answered −32601 here.
 //! - Supported requests are normalized (missing `params` becomes
 //!   `{}`; the tools/call shape is completed) and forwarded to the
-//!   SDK over an in-process duplex.
+//!   SDK over an in-process duplex — strictly one at a time: a
+//!   frame is forwarded only after every earlier forwarded request
+//!   has been answered (see [`Ordering::wait_drained_strict`]).
+//!   The SDK spawns one task per request and those tasks race, so
+//!   without this gate a pipelined `scip_index_status` can execute
+//!   before the `scip_index` ahead of it and report a tree
+//!   unindexed; wire order is the only order that exists, and the
+//!   guard is the only component that sees it.
 //!
 //! The shape follows the fleet template proven in theodolite's,
 //! ache's, and tackle's guards.
@@ -48,12 +55,15 @@ pub type SharedStdout = Arc<Mutex<Stdout>>;
 
 /// Response-ordering state shared by the guard and the pump: the
 /// ids of forwarded requests whose SDK response has not yet been
-/// written to stdout. The SDK answers strictly in request order;
-/// the guard therefore never writes one of its own frames while an
-/// earlier forwarded request is unanswered.
+/// written to stdout. The guard never writes one of its own frames
+/// while an earlier forwarded request is unanswered, and never
+/// forwards the next request while one is unanswered either —
+/// that second wait is what makes execution order equal wire
+/// order despite the SDK's per-request task spawn.
 pub struct Ordering {
     outstanding: Mutex<Vec<Value>>,
     drained: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Ordering {
@@ -62,6 +72,7 @@ impl Ordering {
         Arc::new(Ordering {
             outstanding: Mutex::new(Vec::new()),
             drained: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -79,21 +90,45 @@ impl Ordering {
         self.drained.notify_waiters();
     }
 
+    /// Mark the response stream closed: the pump has ended, so
+    /// the SDK's transport is gone and no further response can ever
+    /// arrive. Waiters wake and stop waiting — a request whose
+    /// response can never come must not wedge the forward loop
+    /// (and with it the whole process) forever.
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.drained.notify_waiters();
+    }
+
     /// Wait until no forwarded request is unanswered. Bounded: if
     /// the SDK died mid-request its response will never come, and
     /// the guard must go on answering framing errors regardless.
     async fn wait_drained(&self) {
         let deadline = std::time::Duration::from_secs(5);
-        let _ = tokio::time::timeout(deadline, async {
-            loop {
-                let notified = self.drained.notified();
-                if self.outstanding.lock().await.is_empty() {
-                    return;
-                }
-                notified.await;
+        let _ = tokio::time::timeout(deadline, self.wait_drained_strict()).await;
+    }
+
+    /// Wait until no forwarded request is unanswered, with no
+    /// deadline. This is the forward path's serialization gate:
+    /// the next request reaches the SDK only once the previous
+    /// response has been written to stdout, so a request can never
+    /// overtake an earlier one still executing (an index build can
+    /// legitimately run far past any fixed deadline, so a bounded
+    /// wait would reopen the race it exists to close). The one
+    /// escape is the pump closing the ordering (the SDK's
+    /// transport is gone): then the wait ends and the forward
+    /// write fails against the dead duplex, ending the session
+    /// instead of hanging it.
+    async fn wait_drained_strict(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst)
+                || self.outstanding.lock().await.is_empty()
+            {
+                return;
             }
-        })
-        .await;
+            notified.await;
+        }
     }
 }
 
@@ -338,6 +373,11 @@ async fn forward_loop(
                     write_frame(stdout, &frame).await;
                 }
                 Action::Forward(frame) => {
+                    // Serialize on wire order: the SDK must finish
+                    // (and the pump must write) the previous request
+                    // before this one is forwarded, so execution
+                    // order can never differ from arrival order.
+                    ordering.wait_drained_strict().await;
                     if let Some(id) = frame.get("id").cloned() {
                         ordering.track(id).await;
                     }
@@ -364,7 +404,7 @@ pub async fn pump(
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => break,
             Ok(_) => {
                 write_bytes(&stdout, &line).await;
                 if let Ok(frame) = serde_json::from_slice::<Value>(&line)
@@ -375,6 +415,7 @@ pub async fn pump(
             }
         }
     }
+    ordering.close();
 }
 
 #[cfg(test)]

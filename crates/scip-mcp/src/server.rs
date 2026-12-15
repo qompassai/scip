@@ -185,11 +185,14 @@ fn mtime_nanos(metadata: &std::fs::Metadata) -> u64 {
 pub struct ScipServer {
     indexer_paths: IndexerPaths,
     cache: Mutex<HashMap<PathBuf, (u64, Arc<TreeIndex>)>>,
-    /// Tool calls execute one at a time, in arrival order. The
-    /// transport dispatches requests concurrently, but these tools
-    /// compose sequentially — a query issued after an index call
-    /// in the same session must see that call's store, not race
-    /// ahead of the indexer and report the tree unindexed.
+    /// Tool calls execute one at a time. Arrival order itself is
+    /// enforced by the guard, which forwards each request only
+    /// after the previous response has been written (the SDK
+    /// spawns a task per request and those tasks race for this
+    /// gate, so the gate alone never ordered anything). These
+    /// tools compose sequentially — a query issued after an index
+    /// call in the same session must see that call's store, not
+    /// race ahead of the indexer and report the tree unindexed.
     dispatch_gate: Mutex<()>,
 }
 
