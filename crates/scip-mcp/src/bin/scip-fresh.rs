@@ -232,7 +232,12 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
                 "failed": report.failed,
                 "entries": entries,
             });
-            Ok((value, if report.failed > 0 { 1 } else { 0 }))
+            // A completed sweep exits 0 even when individual
+            // repos failed: per-repo failure is data in the
+            // report (the systemd unit's job is the sweep, not
+            // any one repo's indexability). A sweep that could
+            // not run at all never reaches this value.
+            Ok((value, 0))
         }
         "install-hooks" => {
             let changed =
