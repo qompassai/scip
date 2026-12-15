@@ -105,11 +105,16 @@ by extension — lua/go/ruby/clang/java delegate to the wired
 Python are generic argv-template entries
 (`rust-analyzer scip {tree} --output {out}`, or `scip-rust`
 via `SCIP_RUST_BIN`; `scip-typescript index --output {out}`;
-`scip-python index --output {out}` — the TS/Python routes
-adopted 2026-12-15 on the Phase E census flag). Adding
-another generic indexer is a registry edit; only a family
-whose CLI cannot emit `index.scip` through an argv template
-would need code.
+`scip-python index --output {out}`; `scip_dart --output
+{out}` — the TS/Python routes adopted 2026-12-15 on the
+Phase E census flag, Dart under the same day's widened
+adoption ruling). scip-dotnet and scip-php are installed on
+primo but deliberately unregistered (dotnet needs an
+explicit solution path the template cannot discover; php's
+release pins an advisory-blocked protobuf range — see the
+2026-12-15 adoption record). Adding another generic indexer
+is a registry edit; only a family whose CLI cannot emit
+`index.scip` through an argv template would need code.
 
 ## Indexers
 
@@ -123,6 +128,7 @@ would need code.
 | Rust | `rust-analyzer` (PATH) | `SCIP_RUST_BIN` | Freshness-store generation only (0.2.0): a generic registry entry running `rust-analyzer scip`; point `SCIP_RUST_BIN` at `scip-rust` where that is the installed route. Not part of the per-tree `scip_index` language set. |
 | TypeScript/JavaScript | `scip-typescript` (PATH) | `SCIP_TYPESCRIPT_BIN` | Freshness-store generation only (0.2.1): a generic registry entry running `scip-typescript index --output {out}` (@sourcegraph/scip-typescript 0.6.2, Apache-2.0, npm). Indexes the tsconfig projects at the tree root; also serves JS and Svelte files. Not part of the per-tree `scip_index` language set. |
 | Python | `scip-python` (PATH) | `SCIP_PYTHON_BIN` | Freshness-store generation only (0.2.1): a generic registry entry running `scip-python index --output {out}` (@sourcegraph/scip-python 0.6.8, Apache-2.0, npm; Pyright-based). Cross-references resolve best with the project's environment installed. Not part of the per-tree `scip_index` language set. |
+| Dart | `scip_dart` (PATH) | `SCIP_DART_BIN` | Freshness-store generation only (0.2.2): a generic registry entry running `scip_dart --output {out}` (scip_dart 1.7.0, Apache-2.0, pub global). The pub binstub needs a working `dart` on PATH (the estate SDK at `/opt/dart-sdk/bin`); pub-cache's bin dir must be on PATH or `SCIP_DART_BIN` set. Not part of the per-tree `scip_index` language set. |
 
 Indexers run as bounded subprocesses: argv only (never a shell),
 stdout/stderr drained into bounded buffers, a hard deadline with

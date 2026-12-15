@@ -402,7 +402,15 @@ impl IndexerRegistry {
     /// (scip-typescript / scip-python, Apache-2.0 npm indexers)
     /// were adopted 2026-12-15 on the Phase E census flag
     /// (Owner ruling): the same emit-`index.scip` pattern,
-    /// carried as pure registry entries.
+    /// carried as pure registry entries. The Dart route
+    /// (scip_dart, Apache-2.0, pub) joined the same day under
+    /// the Owner's widened adoption ruling. scip-dotnet and
+    /// scip-php are deliberately NOT registered: dotnet's
+    /// `index` requires an explicit solution/project path the
+    /// argv template cannot discover in the tree, and php's
+    /// only Packagist release pins a protobuf range blocked
+    /// by a live security advisory (see the adoption record,
+    /// 2026-12-15).
     pub fn builtin() -> IndexerRegistry {
         let builtin = |name: &str, languages: &[&str], extensions: &[&str]| IndexerSpec {
             name: name.to_string(),
@@ -480,6 +488,17 @@ impl IndexerRegistry {
                         "--output".to_string(),
                         "{out}".to_string(),
                     ],
+                    output: Some(OutputMode::File),
+                    version_args: vec!["--version".to_string()],
+                },
+                IndexerSpec {
+                    name: "dart".to_string(),
+                    kind: IndexerKind::Generic,
+                    languages: vec!["dart".to_string()],
+                    extensions: vec!["dart".to_string()],
+                    binary: Some("scip_dart".to_string()),
+                    binary_env: Some("SCIP_DART_BIN".to_string()),
+                    args: vec!["--output".to_string(), "{out}".to_string()],
                     output: Some(OutputMode::File),
                     version_args: vec!["--version".to_string()],
                 },
@@ -1947,7 +1966,8 @@ mod tests {
                 "java",
                 "rust",
                 "typescript",
-                "python"
+                "python",
+                "dart"
             ]
         );
         let rust = registry.for_extension("rs").expect("rust routes .rs");
@@ -1962,6 +1982,14 @@ mod tests {
                 .binary
                 .as_deref(),
             Some("scip-python")
+        );
+        assert_eq!(
+            registry
+                .for_extension("dart")
+                .expect("dart routes .dart")
+                .binary
+                .as_deref(),
+            Some("scip_dart")
         );
         assert_eq!(
             registry.for_extension("lua").expect("lua").kind,

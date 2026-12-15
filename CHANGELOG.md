@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.2 — 2026-12-15
+
+Adoption (widened Owner ruling, same day): the Dart route
+joins the built-in registry — `scip_dart --output {out}`
+(scip_dart 1.7.0, Apache-2.0, pub global on primo). Two
+further indexers from the same ruling are installed on
+primo but deliberately NOT registered, with the reasons
+recorded in the 2026-12-15 adoption record: scip-dotnet
+0.2.16 (its `index` requires an explicit .sln/.csproj path
+the generic argv template cannot discover in a tree — a
+runner rung, not a registry entry) and scip-php v0.0.2
+(its google/protobuf ^3.22 pin is blocked by security
+advisory PKSA-tcfz-w4fm-hhk9 / CVE-2026-6409; no compliant
+release exists on Packagist). Tool surface unchanged
+(7 tools).
+
 ## 0.2.1 — 2026-12-15
 
 Adoption: two generic freshness routes join the built-in
