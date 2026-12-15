@@ -7,6 +7,9 @@
 //! (2026-12-15) adds `census` (compute-or-refresh one repo's
 //! textual census; `ensure` and `sweep` also ride it) and
 //! `census-diff` (the longitudinal diff of two generations).
+//! The tree-sitter structural layer (2026-12-15) adds
+//! `ts-census` (compute-or-refresh one repo's structural
+//! census) and `ts-census-diff` (its longitudinal diff).
 //!
 //! Built for hooks and timers as much as humans: every command
 //! prints one JSON document, `ensure` is fast to no-op, defers
@@ -26,6 +29,9 @@ use scip_core::census::{
 use scip_core::fresh::{
     EnsureOpts, IndexerRegistry, StoreManifest, Via, bloch_record, ensure, freshness_status,
     install_hooks, repo_identity, store_root, sweep, uninstall_hooks,
+};
+use scip_core::tscensus::{
+    TsCensusManifest, bloch_ts_census_record, diff_ts_census, ensure_ts_census, read_ts_census,
 };
 use serde_json::{Value, json};
 
@@ -125,7 +131,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 fn usage() -> String {
-    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers|census|census-diff> \
+    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers|census|census-diff|ts-census|ts-census-diff> \
      [--repo PATH] [--store-root PATH] [--via hook|sweep|manual] [--force] \
      [--deadline-secs N] [--bin PATH] [--no-bloch] \
      [--from TREE] [--to TREE] [--from-file PATH] [--to-file PATH]"
@@ -225,6 +231,18 @@ fn register_bloch_census(manifest: &CensusManifest, repo_path: &Path) -> String 
     )
 }
 
+/// Register one store entry's structural census record in
+/// bloch (its own id, parallel to the census record). The
+/// manifest carries no machine path by design, so the
+/// caller names the repo path the record is rooted at.
+fn register_bloch_ts_census(manifest: &TsCensusManifest, repo_path: &Path) -> String {
+    bloch_register(
+        repo_path,
+        bloch_ts_census_record(manifest),
+        "scip structural census metadata for a qompassai SFW code-intelligence repo; counts, hashes and version stamps only, no file content",
+    )
+}
+
 fn print_json(value: &Value) {
     println!(
         "{}",
@@ -319,6 +337,55 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
                 }
             };
             let diff = diff_census(&from, &to);
+            let value = serde_json::to_value(&diff).map_err(|error| error.to_string())?;
+            Ok((value, 0))
+        }
+        "ts-census" => {
+            let outcome = ensure_ts_census(&args.repo, &root, args.deadline_secs)
+                .map_err(|error| error.to_string())?;
+            let mut value = serde_json::to_value(&outcome).map_err(|error| error.to_string())?;
+            if outcome.action == "generated"
+                && let Some(manifest) = &outcome.manifest
+            {
+                let bloch = if args.no_bloch {
+                    "skipped (--no-bloch)".to_string()
+                } else {
+                    register_bloch_ts_census(manifest, &args.repo)
+                };
+                value["bloch"] = Value::String(bloch);
+            }
+            let code = if outcome.action == "failed" { 1 } else { 0 };
+            Ok((value, code))
+        }
+        "ts-census-diff" => {
+            let read_file = |path: &Path| -> Result<TsCensusManifest, String> {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?;
+                serde_json::from_str(&text)
+                    .map_err(|error| format!("parse {}: {error}", path.display()))
+            };
+            let (from, to) = match (&args.from_file, &args.to_file) {
+                (Some(from_file), Some(to_file)) => (read_file(from_file)?, read_file(to_file)?),
+                _ => {
+                    let identity = repo_identity(&args.repo);
+                    let from_tree = args
+                        .from_tree
+                        .as_deref()
+                        .ok_or("ts-census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
+                    let to_tree = args
+                        .to_tree
+                        .as_deref()
+                        .ok_or("ts-census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
+                    let from = read_ts_census(&root, &identity, from_tree).ok_or_else(|| {
+                        format!("no structural census in the store for tree {from_tree}")
+                    })?;
+                    let to = read_ts_census(&root, &identity, to_tree).ok_or_else(|| {
+                        format!("no structural census in the store for tree {to_tree}")
+                    })?;
+                    (from, to)
+                }
+            };
+            let diff = diff_ts_census(&from, &to);
             let value = serde_json::to_value(&diff).map_err(|error| error.to_string())?;
             Ok((value, 0))
         }

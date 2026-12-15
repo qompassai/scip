@@ -20,6 +20,7 @@ pub mod index;
 pub mod indexer;
 pub mod model;
 pub mod store;
+pub mod tscensus;
 
 /// Generated SCIP protobuf types (vendored `proto/scip.proto`).
 /// The doc comments are the schema's own and their list
