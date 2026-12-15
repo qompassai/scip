@@ -10,9 +10,14 @@
 //! `manifest.json` — the build record (repo identity, tree and
 //! commit hashes, per-indexer identity/version/sha256/bytes).
 //! A `latest.json` beside the tree-hash directories names the
-//! newest entry; freshness is a tree-hash comparison, never a
-//! guess: an index whose tree hash differs from HEAD's is STALE
-//! and is never presented as current.
+//! most recently *generated* entry — which may index a
+//! historical tree (a scratch-worktree or longitudinal
+//! generation), so freshness never reads it: status resolves
+//! the current tree's own entry directly, and otherwise the
+//! newest entry actually present. Freshness is a tree-hash
+//! comparison, never a guess: an index whose tree hash
+//! differs from HEAD's is STALE and is never presented as
+//! current.
 //!
 //! Indexers are configuration, not code, wherever they share the
 //! emit-`index.scip` pattern: the registry (built-in defaults,
@@ -853,6 +858,35 @@ pub fn read_latest(root: &Path, identity: &RepoIdentity) -> Option<LatestPointer
     read_json(&repo_store_dir(root, identity).join("latest.json"))
 }
 
+/// The newest entry actually present in a repo's store: the
+/// manifest with the greatest generation time across the
+/// repo's tree-hash directories. Ties break on tree hash, so
+/// the choice is deterministic. An entry whose manifest does
+/// not parse is skipped — an unreadable entry is not evidence.
+/// This, not `latest.json`, is the fallback freshness reads:
+/// generation overwrites the pointer with whatever tree was
+/// generated last, including historical trees.
+pub fn newest_entry(root: &Path, identity: &RepoIdentity) -> Option<StoreManifest> {
+    let entries = std::fs::read_dir(repo_store_dir(root, identity)).ok()?;
+    let mut best: Option<StoreManifest> = None;
+    for entry in entries.flatten() {
+        let Some(manifest) = read_json::<StoreManifest>(&entry.path().join("manifest.json")) else {
+            continue;
+        };
+        let wins = match &best {
+            None => true,
+            Some(current) => {
+                (manifest.generated_at_unix, manifest.tree_hash.as_str())
+                    > (current.generated_at_unix, current.tree_hash.as_str())
+            }
+        };
+        if wins {
+            best = Some(manifest);
+        }
+    }
+    best
+}
+
 /// Verify an entry: its primary index exists and hashes to the
 /// manifest's recorded sha256 and byte size.
 pub fn verify_entry(root: &Path, manifest: &StoreManifest) -> bool {
@@ -1018,24 +1052,36 @@ pub fn freshness_status(repo: &Path, root: &Path) -> Result<FreshnessStatus, Cor
     let current_tree = current_tree_hash(&canonical);
     let current_commit = current_commit(&canonical);
 
-    // The indexed tree: the central store's newest entry wins;
-    // without one, fall back to the per-tree store's build
+    // The indexed tree: resolve the current tree's own entry
+    // directly — the store is content-addressed by tree hash,
+    // so an entry for HEAD's tree is the freshness fact.
+    // latest.json is NOT consulted: generation overwrites it
+    // with whatever tree was generated last, including
+    // historical trees from scratch worktrees, so the pointer
+    // can name a tree that is not the repo's newest relevant
+    // entry (the 2026-12-15 pointer defect, reproduced live:
+    // torogao read STALE while its current tree's entry sat
+    // in the store). Without a current-tree entry, the newest
+    // entry actually present carries the Stale report; without
+    // any entry, fall back to the per-tree store's build
     // record (its fingerprint's HEAD, resolved to a tree hash).
     let mut indexed_tree: Option<String> = None;
     let mut indexed_commit: Option<String> = None;
     let mut indexed_at: Option<u64> = None;
     let mut indexed_indexers: Vec<String> = Vec::new();
-    if let Some(latest) = read_latest(root, &identity) {
-        indexed_tree = Some(latest.tree_hash.clone());
-        indexed_commit = Some(latest.commit_hash.clone());
-        indexed_at = Some(latest.generated_at_unix);
-        if let Some(manifest) = read_manifest(root, &identity, &latest.tree_hash) {
-            indexed_indexers = manifest
-                .indexers
-                .iter()
-                .map(|indexer| indexer.name.clone())
-                .collect();
-        }
+    let current_manifest = current_tree
+        .as_deref()
+        .and_then(|tree| read_manifest(root, &identity, tree));
+    let resolved = current_manifest.or_else(|| newest_entry(root, &identity));
+    if let Some(manifest) = resolved {
+        indexed_tree = Some(manifest.tree_hash.clone());
+        indexed_commit = Some(manifest.commit_hash.clone());
+        indexed_at = Some(manifest.generated_at_unix);
+        indexed_indexers = manifest
+            .indexers
+            .iter()
+            .map(|indexer| indexer.name.clone())
+            .collect();
     } else if let Ok(Some(meta)) = crate::store::read_meta(&canonical)
         && let Some(head) = &meta.fingerprint.git_head
     {
@@ -2254,5 +2300,242 @@ mod tests {
         assert_eq!(id, "scip-index-qompassai-scip-0123456789ab");
         assert_eq!(subjects.len(), 2);
         assert!(answer.contains("0123456789abcdef"));
+    }
+
+    fn fixture_manifest(
+        identity: &RepoIdentity,
+        mirror: &Path,
+        tree_hash: &str,
+        generated_at_unix: u64,
+    ) -> StoreManifest {
+        StoreManifest {
+            version: MANIFEST_VERSION,
+            owner: identity.owner.clone(),
+            repo: identity.repo.clone(),
+            remote_url: identity.remote_url.clone(),
+            mirror_path: mirror.display().to_string(),
+            tree_hash: tree_hash.to_string(),
+            commit_hash: "89abcdef012345670123456789abcdef01234567".to_string(),
+            generated_at_unix,
+            recipe_version: RECIPE_VERSION.to_string(),
+            tool_name: "scip".to_string(),
+            tool_version: "0.2.2".to_string(),
+            primary_index_file: "index.scip".to_string(),
+            index_sha256: sha256_hex(b"abc"),
+            index_bytes: 3,
+            indexers: vec![ManifestIndexer {
+                name: "rust".to_string(),
+                languages: vec!["rust".to_string()],
+                binary: "rust-analyzer".to_string(),
+                indexer_version: "unknown".to_string(),
+                index_file: "index-rust.scip".to_string(),
+                sha256: sha256_hex(b"abc"),
+                bytes: 3,
+                documents: None,
+                symbols: None,
+            }],
+        }
+    }
+
+    fn write_entry(root: &Path, manifest: &StoreManifest) {
+        let identity = RepoIdentity {
+            remote_url: manifest.remote_url.clone(),
+            mirror_path: manifest.mirror_path.clone(),
+            owner: manifest.owner.clone(),
+            repo: manifest.repo.clone(),
+        };
+        let dir = entry_dir(root, &identity, &manifest.tree_hash);
+        std::fs::create_dir_all(&dir).expect("entry dir");
+        let text = serde_json::to_string(manifest).expect("serialize manifest");
+        std::fs::write(dir.join("manifest.json"), text).expect("write manifest");
+    }
+
+    #[test]
+    fn ok_newest_entry_picks_greatest_generation_time() {
+        let root = std::env::temp_dir().join(format!("scip-fresh-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("store root");
+        let mirror = Path::new("/home/phaedrus/.GH/Qompass/fixture");
+        let identity = RepoIdentity {
+            remote_url: Some("git@github.com:qompassai/fixture.git".to_string()),
+            mirror_path: mirror.display().to_string(),
+            owner: "qompassai".to_string(),
+            repo: "fixture".to_string(),
+        };
+        assert!(newest_entry(&root, &identity).is_none(), "empty store");
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                mirror,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                100,
+            ),
+        );
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                mirror,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                300,
+            ),
+        );
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                mirror,
+                "cccccccccccccccccccccccccccccccccccccccc",
+                200,
+            ),
+        );
+        // An unreadable manifest is skipped, never evidence.
+        let bad = entry_dir(&root, &identity, "dddddddddddddddddddddddddddddddddddddddd");
+        std::fs::create_dir_all(&bad).expect("bad entry dir");
+        std::fs::write(bad.join("manifest.json"), "not json").expect("write bad manifest");
+        let newest = newest_entry(&root, &identity).expect("newest entry");
+        assert_eq!(newest.tree_hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(newest.generated_at_unix, 300);
+        // Ties break on tree hash so the choice is deterministic.
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                mirror,
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                300,
+            ),
+        );
+        let newest = newest_entry(&root, &identity).expect("newest entry after tie");
+        assert_eq!(newest.tree_hash, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn git_ok(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn fixture_repo(tag: &str) -> (PathBuf, String) {
+        let dir =
+            std::env::temp_dir().join(format!("scip-fresh-status-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("repo dir");
+        git_ok(&dir, &["init", "-q", "."]);
+        std::fs::write(dir.join("lib.rs"), "pub fn f() {}\n").expect("seed file");
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(
+            &dir,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let tree = git_ok(&dir, &["rev-parse", "HEAD^{tree}"]);
+        (dir, tree)
+    }
+
+    fn write_pointer(root: &Path, identity: &RepoIdentity, tree_hash: &str, at: u64) {
+        let pointer = LatestPointer {
+            tree_hash: tree_hash.to_string(),
+            commit_hash: "89abcdef012345670123456789abcdef01234567".to_string(),
+            generated_at_unix: at,
+        };
+        write_json_atomic(
+            &repo_store_dir(root, identity).join("latest.json"),
+            &pointer,
+        )
+        .expect("write pointer");
+    }
+
+    #[test]
+    fn ok_freshness_status_ignores_latest_pointer() {
+        // The 2026-12-15 pointer defect as a fixture: an entry
+        // for the current tree exists, but latest.json names a
+        // historical tree generated later. Status must resolve
+        // the current tree's own entry and read Fresh.
+        let (repo, tree) = fixture_repo("pointer");
+        let root =
+            std::env::temp_dir().join(format!("scip-fresh-store-pointer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("store root");
+        let canonical = canonical_tree(&repo).expect("canonical repo");
+        let identity = repo_identity(&canonical);
+        write_entry(&root, &fixture_manifest(&identity, &canonical, &tree, 100));
+        let historical = "ffffffffffffffffffffffffffffffffffffffff";
+        write_entry(
+            &root,
+            &fixture_manifest(&identity, &canonical, historical, 999),
+        );
+        write_pointer(&root, &identity, historical, 999);
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Fresh);
+        assert_eq!(status.indexed_tree_hash.as_deref(), Some(tree.as_str()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ok_freshness_status_stale_names_newest_present_entry() {
+        // No entry for the current tree: the Stale report names
+        // the newest entry actually present, even when the
+        // pointer names an older one.
+        let (repo, _tree) = fixture_repo("stale");
+        let root =
+            std::env::temp_dir().join(format!("scip-fresh-store-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("store root");
+        let canonical = canonical_tree(&repo).expect("canonical repo");
+        let identity = repo_identity(&canonical);
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                &canonical,
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                500,
+            ),
+        );
+        write_entry(
+            &root,
+            &fixture_manifest(
+                &identity,
+                &canonical,
+                "dddddddddddddddddddddddddddddddddddddddd",
+                100,
+            ),
+        );
+        write_pointer(
+            &root,
+            &identity,
+            "dddddddddddddddddddddddddddddddddddddddd",
+            100,
+        );
+        let status = freshness_status(&repo, &root).expect("status");
+        assert_eq!(status.verdict, Verdict::Stale);
+        assert_eq!(
+            status.indexed_tree_hash.as_deref(),
+            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
