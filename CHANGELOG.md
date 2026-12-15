@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1 — 2026-12-15
+
+Adoption: two generic freshness routes join the built-in
+indexer registry — TypeScript/JavaScript via
+`scip-typescript` (@sourcegraph/scip-typescript 0.6.2) and
+Python via `scip-python` (@sourcegraph/scip-python 0.6.8),
+both Apache-2.0 npm indexers installed on primo at
+`~/.local/bin`. Adopted on the Phase E census flag (Owner
+ruling 2026-12-15): both share the emit-`index.scip`
+pattern, so the adoption is registry entries plus README
+coverage, no new machinery. Freshness-store generation only;
+the per-tree `scip_index` language set and the MCP tool
+surface (7 tools) are unchanged.
+
 ## 0.2.0 — 2026-12-15
 
 Phase B: the freshness machinery. Content-addressed index

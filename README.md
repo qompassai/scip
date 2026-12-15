@@ -101,11 +101,15 @@ not code, wherever an indexer shares the emit-`index.scip`
 pattern: the registry (built-ins, overridable by
 `<store-root>/indexers.json` or `SCIP_FRESH_INDEXERS`) routes
 by extension — lua/go/ruby/clang/java delegate to the wired
-`index_tree` machinery; Rust is a generic argv-template entry
+`index_tree` machinery; Rust, TypeScript/JavaScript and
+Python are generic argv-template entries
 (`rust-analyzer scip {tree} --output {out}`, or `scip-rust`
-via `SCIP_RUST_BIN`). Adding another generic indexer is a
-registry edit; only a family whose CLI cannot emit
-`index.scip` through an argv template would need code.
+via `SCIP_RUST_BIN`; `scip-typescript index --output {out}`;
+`scip-python index --output {out}` — the TS/Python routes
+adopted 2026-12-15 on the Phase E census flag). Adding
+another generic indexer is a registry edit; only a family
+whose CLI cannot emit `index.scip` through an argv template
+would need code.
 
 ## Indexers
 
@@ -117,6 +121,8 @@ registry edit; only a family whose CLI cannot emit
 | C/C++ | `~/.local/bin/scip-clang` | `SCIP_CLANG_BIN` | Requires `compile_commands.json` at the root or in `build/`; without one the language is reported unattemptable, not failed silently. |
 | Java | `~/.local/bin/scip-java` | `SCIP_JAVA_BIN` | Requires `pom.xml` or `build.gradle*` at the root; drives the project's build tool. |
 | Rust | `rust-analyzer` (PATH) | `SCIP_RUST_BIN` | Freshness-store generation only (0.2.0): a generic registry entry running `rust-analyzer scip`; point `SCIP_RUST_BIN` at `scip-rust` where that is the installed route. Not part of the per-tree `scip_index` language set. |
+| TypeScript/JavaScript | `scip-typescript` (PATH) | `SCIP_TYPESCRIPT_BIN` | Freshness-store generation only (0.2.1): a generic registry entry running `scip-typescript index --output {out}` (@sourcegraph/scip-typescript 0.6.2, Apache-2.0, npm). Indexes the tsconfig projects at the tree root; also serves JS and Svelte files. Not part of the per-tree `scip_index` language set. |
+| Python | `scip-python` (PATH) | `SCIP_PYTHON_BIN` | Freshness-store generation only (0.2.1): a generic registry entry running `scip-python index --output {out}` (@sourcegraph/scip-python 0.6.8, Apache-2.0, npm; Pyright-based). Cross-references resolve best with the project's environment installed. Not part of the per-tree `scip_index` language set. |
 
 Indexers run as bounded subprocesses: argv only (never a shell),
 stdout/stderr drained into bounded buffers, a hard deadline with

@@ -394,10 +394,15 @@ pub struct IndexerRegistry {
 impl IndexerRegistry {
     /// The built-in registry: the estate's five wired indexers
     /// (diver's set: lua via scip-lua whole-tree, go, ruby,
-    /// clang, java) plus the generic Rust route. The Rust route
+    /// clang, java) plus the generic routes. The Rust route
     /// defaults to `rust-analyzer scip` (the recipe's standard
     /// route check: rust-analyzer when present, `scip-rust`
     /// when configured via `SCIP_RUST_BIN` / the registry file).
+    /// The TypeScript/JavaScript and Python routes
+    /// (scip-typescript / scip-python, Apache-2.0 npm indexers)
+    /// were adopted 2026-12-15 on the Phase E census flag
+    /// (Owner ruling): the same emit-`index.scip` pattern,
+    /// carried as pure registry entries.
     pub fn builtin() -> IndexerRegistry {
         let builtin = |name: &str, languages: &[&str], extensions: &[&str]| IndexerSpec {
             name: name.to_string(),
@@ -432,6 +437,46 @@ impl IndexerRegistry {
                     args: vec![
                         "scip".to_string(),
                         "{tree}".to_string(),
+                        "--output".to_string(),
+                        "{out}".to_string(),
+                    ],
+                    output: Some(OutputMode::File),
+                    version_args: vec!["--version".to_string()],
+                },
+                IndexerSpec {
+                    name: "typescript".to_string(),
+                    kind: IndexerKind::Generic,
+                    languages: vec!["typescript".to_string(), "javascript".to_string()],
+                    extensions: vec![
+                        "ts".to_string(),
+                        "tsx".to_string(),
+                        "mts".to_string(),
+                        "cts".to_string(),
+                        "js".to_string(),
+                        "jsx".to_string(),
+                        "mjs".to_string(),
+                        "cjs".to_string(),
+                        "svelte".to_string(),
+                    ],
+                    binary: Some("scip-typescript".to_string()),
+                    binary_env: Some("SCIP_TYPESCRIPT_BIN".to_string()),
+                    args: vec![
+                        "index".to_string(),
+                        "--output".to_string(),
+                        "{out}".to_string(),
+                    ],
+                    output: Some(OutputMode::File),
+                    version_args: vec!["--version".to_string()],
+                },
+                IndexerSpec {
+                    name: "python".to_string(),
+                    kind: IndexerKind::Generic,
+                    languages: vec!["python".to_string()],
+                    extensions: vec!["py".to_string(), "pyi".to_string()],
+                    binary: Some("scip-python".to_string()),
+                    binary_env: Some("SCIP_PYTHON_BIN".to_string()),
+                    args: vec![
+                        "index".to_string(),
                         "--output".to_string(),
                         "{out}".to_string(),
                     ],
@@ -1885,16 +1930,39 @@ mod tests {
     }
 
     #[test]
-    fn ok_builtin_registry_covers_diver_set_and_rust() {
+    fn ok_builtin_registry_covers_diver_set_and_generic_routes() {
         let registry = IndexerRegistry::builtin();
         let names: Vec<&str> = registry
             .indexers
             .iter()
             .map(|spec| spec.name.as_str())
             .collect();
-        assert_eq!(names, ["lua", "go", "ruby", "clang", "java", "rust"]);
+        assert_eq!(
+            names,
+            [
+                "lua",
+                "go",
+                "ruby",
+                "clang",
+                "java",
+                "rust",
+                "typescript",
+                "python"
+            ]
+        );
         let rust = registry.for_extension("rs").expect("rust routes .rs");
         assert_eq!(rust.kind, IndexerKind::Generic);
+        let typescript = registry.for_extension("ts").expect("typescript routes .ts");
+        assert_eq!(typescript.kind, IndexerKind::Generic);
+        assert_eq!(typescript.binary.as_deref(), Some("scip-typescript"));
+        assert_eq!(
+            registry
+                .for_extension("py")
+                .expect("python routes .py")
+                .binary
+                .as_deref(),
+            Some("scip-python")
+        );
         assert_eq!(
             registry.for_extension("lua").expect("lua").kind,
             IndexerKind::Builtin
