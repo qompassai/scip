@@ -3,7 +3,10 @@
 //! `scip_core::fresh`: generate-if-stale (`ensure`), tree-hash
 //! freshness (`status`), hook management (`install-hooks` /
 //! `uninstall-hooks`), the reconcile `sweep`, and the indexer
-//! registry view (`indexers`).
+//! registry view (`indexers`). The ripgrep census layer
+//! (2026-12-15) adds `census` (compute-or-refresh one repo's
+//! textual census; `ensure` and `sweep` also ride it) and
+//! `census-diff` (the longitudinal diff of two generations).
 //!
 //! Built for hooks and timers as much as humans: every command
 //! prints one JSON document, `ensure` is fast to no-op, defers
@@ -17,9 +20,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use scip_core::census::{
+    CensusManifest, bloch_census_record, diff_census, ensure_census, read_census,
+};
 use scip_core::fresh::{
     EnsureOpts, IndexerRegistry, StoreManifest, Via, bloch_record, ensure, freshness_status,
-    install_hooks, store_root, sweep, uninstall_hooks,
+    install_hooks, repo_identity, store_root, sweep, uninstall_hooks,
 };
 use serde_json::{Value, json};
 
@@ -32,6 +38,10 @@ struct Args {
     deadline_secs: u64,
     bin: PathBuf,
     no_bloch: bool,
+    from_tree: Option<String>,
+    to_tree: Option<String>,
+    from_file: Option<PathBuf>,
+    to_file: Option<PathBuf>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -44,6 +54,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         deadline_secs: scip_core::INDEXER_DEADLINE_SECS_DEFAULT,
         bin: PathBuf::from("/opt/scip/bin/scip-fresh"),
         no_bloch: false,
+        from_tree: None,
+        to_tree: None,
+        from_file: None,
+        to_file: None,
     };
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
@@ -75,6 +89,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--force" => args.force = true,
             "--no-bloch" => args.no_bloch = true,
+            "--from" => {
+                args.from_tree = Some(iter.next().ok_or("--from needs a tree hash")?.clone());
+            }
+            "--to" => {
+                args.to_tree = Some(iter.next().ok_or("--to needs a tree hash")?.clone());
+            }
+            "--from-file" => {
+                args.from_file = Some(PathBuf::from(
+                    iter.next().ok_or("--from-file needs a path")?,
+                ));
+            }
+            "--to-file" => {
+                args.to_file = Some(PathBuf::from(
+                    iter.next().ok_or("--to-file needs a path")?,
+                ));
+            }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag {other}\n{}", usage()));
@@ -95,18 +125,23 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 fn usage() -> String {
-    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers> \
+    "usage: scip-fresh <ensure|status|sweep|install-hooks|uninstall-hooks|indexers|census|census-diff> \
      [--repo PATH] [--store-root PATH] [--via hook|sweep|manual] [--force] \
-     [--deadline-secs N] [--bin PATH] [--no-bloch]"
+     [--deadline-secs N] [--bin PATH] [--no-bloch] \
+     [--from TREE] [--to TREE] [--from-file PATH] [--to-file PATH]"
         .to_string()
 }
 
-/// Register one store entry in bloch via its editrecord CLI
+/// Register one record in bloch via its editrecord CLI
 /// face (the same store the editrecord_* MCP tools serve).
 /// `add` first; an existing id is refreshed with `replace`.
-/// Registration trouble is reported, never fatal: the index
-/// exists whether or not its bloch record landed.
-fn register_bloch(manifest: &StoreManifest) -> String {
+/// Registration trouble is reported, never fatal: the store
+/// entry exists whether or not its bloch record landed.
+fn bloch_register(
+    root_path: &Path,
+    record: (String, Vec<String>, String, String),
+    evidence: &str,
+) -> String {
     let bin = std::env::var_os("SCIP_FRESH_BLOCH_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/opt/bloch/bin/bloch"));
@@ -124,7 +159,7 @@ fn register_bloch(manifest: &StoreManifest) -> String {
                 .join("bloch")
                 .join("edit-records.json")
         });
-    let (id, subjects, answer, source) = bloch_record(manifest);
+    let (id, subjects, answer, source) = record;
     let attempt = |op: &str| -> Result<(), String> {
         let mut command = Command::new(&bin);
         command
@@ -132,7 +167,7 @@ fn register_bloch(manifest: &StoreManifest) -> String {
             .arg("--store")
             .arg(&store)
             .arg("--root")
-            .arg(&manifest.mirror_path)
+            .arg(root_path)
             .arg(op)
             .arg(&id);
         for subject in &subjects {
@@ -146,7 +181,7 @@ fn register_bloch(manifest: &StoreManifest) -> String {
             .arg("--label")
             .arg("sfw")
             .arg("--label-evidence")
-            .arg("scip index metadata for a qompassai SFW code-intelligence repo; no content beyond hashes and paths");
+            .arg(evidence);
         let output = command
             .output()
             .map_err(|error| format!("spawn bloch: {error}"))?;
@@ -167,6 +202,27 @@ fn register_bloch(manifest: &StoreManifest) -> String {
             Err(second) => format!("failed: add: {first}; replace: {second}"),
         },
     }
+}
+
+/// Register one store entry's index record in bloch.
+fn register_bloch(manifest: &StoreManifest) -> String {
+    bloch_register(
+        Path::new(&manifest.mirror_path),
+        bloch_record(manifest),
+        "scip index metadata for a qompassai SFW code-intelligence repo; no content beyond hashes and paths",
+    )
+}
+
+/// Register one store entry's census record in bloch (its
+/// own id, parallel to the index record). The census
+/// manifest carries no machine path by design, so the
+/// caller names the repo path the record is rooted at.
+fn register_bloch_census(manifest: &CensusManifest, repo_path: &Path) -> String {
+    bloch_register(
+        repo_path,
+        bloch_census_record(manifest),
+        "scip textual census metadata for a qompassai SFW code-intelligence repo; counts, hashes and version stamps only, no file content",
+    )
 }
 
 fn print_json(value: &Value) {
@@ -201,8 +257,70 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
                 };
                 value["bloch"] = Value::String(bloch);
             }
+            if let Some(census) = &outcome.census
+                && census.action == "generated"
+                && let Some(manifest) = &census.manifest
+            {
+                let bloch = if args.no_bloch {
+                    "skipped (--no-bloch)".to_string()
+                } else {
+                    register_bloch_census(manifest, &args.repo)
+                };
+                value["census_bloch"] = Value::String(bloch);
+            }
             let code = if outcome.action == "failed" { 1 } else { 0 };
             Ok((value, code))
+        }
+        "census" => {
+            let outcome = ensure_census(&args.repo, &root, args.deadline_secs)
+                .map_err(|error| error.to_string())?;
+            let mut value = serde_json::to_value(&outcome).map_err(|error| error.to_string())?;
+            if outcome.action == "generated"
+                && let Some(manifest) = &outcome.manifest
+            {
+                let bloch = if args.no_bloch {
+                    "skipped (--no-bloch)".to_string()
+                } else {
+                    register_bloch_census(manifest, &args.repo)
+                };
+                value["bloch"] = Value::String(bloch);
+            }
+            let code = if outcome.action == "failed" { 1 } else { 0 };
+            Ok((value, code))
+        }
+        "census-diff" => {
+            let read_file = |path: &Path| -> Result<CensusManifest, String> {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?;
+                serde_json::from_str(&text)
+                    .map_err(|error| format!("parse {}: {error}", path.display()))
+            };
+            let (from, to) = match (&args.from_file, &args.to_file) {
+                (Some(from_file), Some(to_file)) => {
+                    (read_file(from_file)?, read_file(to_file)?)
+                }
+                _ => {
+                    let identity = repo_identity(&args.repo);
+                    let from_tree = args
+                        .from_tree
+                        .as_deref()
+                        .ok_or("census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
+                    let to_tree = args
+                        .to_tree
+                        .as_deref()
+                        .ok_or("census-diff needs --from and --to tree hashes (or --from-file/--to-file)")?;
+                    let from = read_census(&root, &identity, from_tree).ok_or_else(|| {
+                        format!("no census in the store for tree {from_tree}")
+                    })?;
+                    let to = read_census(&root, &identity, to_tree).ok_or_else(|| {
+                        format!("no census in the store for tree {to_tree}")
+                    })?;
+                    (from, to)
+                }
+            };
+            let diff = diff_census(&from, &to);
+            let value = serde_json::to_value(&diff).map_err(|error| error.to_string())?;
+            Ok((value, 0))
         }
         "status" => {
             let status = freshness_status(&args.repo, &root).map_err(|error| error.to_string())?;
@@ -221,6 +339,14 @@ fn run(args: &Args) -> Result<(Value, u8), String> {
                         register_bloch(manifest)
                     };
                     value["bloch"] = Value::String(bloch);
+                }
+                if let Some(census) = &entry.census {
+                    let bloch = if args.no_bloch {
+                        "skipped (--no-bloch)".to_string()
+                    } else {
+                        register_bloch_census(census, Path::new(&entry.repo_path))
+                    };
+                    value["census_bloch"] = Value::String(bloch);
                 }
                 entries.push(value);
             }
