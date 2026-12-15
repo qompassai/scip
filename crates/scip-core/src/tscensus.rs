@@ -66,7 +66,7 @@ pub const TS_CENSUS_VERSION: u32 = 1;
 pub const QUERIES_ENV: &str = "SCIP_FRESH_TS_QUERIES";
 /// The counter method version: file selection, parsing,
 /// and counting semantics as one stamp.
-pub const COUNTER_METHOD: &str = "ts-count/1";
+pub const COUNTER_METHOD: &str = "ts-count/2";
 /// tree-sitter core version this build pins (Cargo.lock).
 pub const GRAMMAR_CORE: &str = "tree-sitter 0.25.10";
 /// Rust grammar version this build pins (Cargo.lock).
@@ -94,7 +94,7 @@ pub const INVENTORY_RULE: &str = "file list = `rg --files \
     they are not disabled; symlinked directories are not \
     descended (no `--follow`); paths are decoded lossy UTF-8";
 /// The counting rule, stated in every manifest.
-pub const COUNTING_RULE: &str = "ts-count/1: each file is parsed once \
+pub const COUNTING_RULE: &str = "ts-count/2: each file is parsed once \
     with its language's pinned grammar; a query's count in a file is \
     the number of distinct nodes captured as @cap by that query in \
     that file (a node captured by two matches counts once — the \
@@ -401,7 +401,7 @@ pub struct TsCensusManifest {
     pub tool_version: String,
     /// The query set the counts were computed under.
     pub query_set: QuerySetStamp,
-    /// The counter method version (`ts-count/1`).
+    /// The counter method version (`ts-count/2`).
     pub counter_method: String,
     /// The grammar versions that produced the trees.
     pub grammars: GrammarStamps,
@@ -1412,7 +1412,7 @@ mod tests {
         let tree = fixture_tree("diffm", &[("q3_impl.rs", Q3)]);
         let from = compute(&tree);
         let mut to = from.clone();
-        to.counter_method = "ts-count/2".to_string();
+        to.counter_method = "ts-count/1".to_string();
         let diff = diff_ts_census(&from, &to);
         assert!(!diff.comparable);
         assert!(diff.queries.is_none());
@@ -1439,7 +1439,7 @@ mod tests {
         assert_eq!(id, "scip-tscensus-ntranch-torogao-47be67d3bc92");
         assert_eq!(subjects.len(), 2);
         assert!(answer.contains("rust-unwrap-calls"));
-        assert!(answer.contains("ts-count/1"));
+        assert!(answer.contains("ts-count/2"));
         assert!(source.contains("ts-census scip-tscensus/1"));
     }
 }
