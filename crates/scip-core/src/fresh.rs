@@ -404,13 +404,16 @@ impl IndexerRegistry {
     /// (Owner ruling): the same emit-`index.scip` pattern,
     /// carried as pure registry entries. The Dart route
     /// (scip_dart, Apache-2.0, pub) joined the same day under
-    /// the Owner's widened adoption ruling. scip-dotnet and
-    /// scip-php are deliberately NOT registered: dotnet's
-    /// `index` requires an explicit solution/project path the
-    /// argv template cannot discover in the tree, and php's
-    /// only Packagist release pins a protobuf range blocked
-    /// by a live security advisory (see the adoption record,
-    /// 2026-12-15).
+    /// the Owner's widened adoption ruling. The .NET route
+    /// (scip-dotnet, Apache-2.0, NuGet tool) joined once the
+    /// generic runner learned the `{project}` placeholder:
+    /// `index` requires an explicit solution/project path, so
+    /// the runner discovers it in the tree at generation time
+    /// (solutions outrank project files; shallowest, then
+    /// lexicographic). scip-php remains deliberately NOT
+    /// registered: its only Packagist release pins a protobuf
+    /// range blocked by a live security advisory (see the
+    /// adoption record, 2026-12-15).
     pub fn builtin() -> IndexerRegistry {
         let builtin = |name: &str, languages: &[&str], extensions: &[&str]| IndexerSpec {
             name: name.to_string(),
@@ -499,6 +502,28 @@ impl IndexerRegistry {
                     binary: Some("scip_dart".to_string()),
                     binary_env: Some("SCIP_DART_BIN".to_string()),
                     args: vec!["--output".to_string(), "{out}".to_string()],
+                    output: Some(OutputMode::File),
+                    version_args: vec!["--version".to_string()],
+                },
+                IndexerSpec {
+                    name: "dotnet".to_string(),
+                    kind: IndexerKind::Generic,
+                    languages: vec!["csharp".to_string()],
+                    extensions: vec![
+                        "cs".to_string(),
+                        "csproj".to_string(),
+                        "sln".to_string(),
+                        "slnx".to_string(),
+                        "vb".to_string(),
+                    ],
+                    binary: Some("scip-dotnet".to_string()),
+                    binary_env: Some("SCIP_DOTNET_BIN".to_string()),
+                    args: vec![
+                        "index".to_string(),
+                        "{project}".to_string(),
+                        "--output".to_string(),
+                        "{out}".to_string(),
+                    ],
                     output: Some(OutputMode::File),
                     version_args: vec!["--version".to_string()],
                 },
@@ -1455,6 +1480,81 @@ fn generic_binary(spec: &IndexerSpec) -> String {
     spec.binary.clone().unwrap_or_else(|| spec.name.clone())
 }
 
+/// Discover the project file a `{project}` argv placeholder
+/// names: the solution or project file an indexer such as
+/// scip-dotnet must be handed explicitly. Solutions
+/// (.sln/.slnx) outrank project files (.csproj/.vbproj);
+/// within a class the shallowest path wins and ties break
+/// lexicographically, so the choice is deterministic. The
+/// walk is bounded (depth and entries) and skips VCS and
+/// build-output directories. Returns the tree-relative path,
+/// since the indexer runs with the tree as its cwd.
+fn discover_project_file(tree: &Path) -> Result<PathBuf, String> {
+    const SKIP_DIRS: [&str; 6] = [".git", ".scratch", "bin", "node_modules", "obj", "target"];
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 8192;
+    let mut solutions: Vec<PathBuf> = Vec::new();
+    let mut projects: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(tree.to_path_buf(), 0)];
+    let mut visited: usize = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited > MAX_ENTRIES {
+            break;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<(String, PathBuf, bool)> = read
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().to_string(),
+                    entry.path(),
+                    entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false),
+                )
+            })
+            .collect();
+        entries.sort();
+        for (name, path, is_dir) in entries {
+            visited += 1;
+            if is_dir {
+                if depth < MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+            } else {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".sln") || lower.ends_with(".slnx") {
+                    solutions.push(path);
+                } else if lower.ends_with(".csproj") || lower.ends_with(".vbproj") {
+                    projects.push(path);
+                }
+            }
+        }
+    }
+    let pick = |candidates: &[PathBuf]| -> Option<PathBuf> {
+        candidates
+            .iter()
+            .min_by(|a, b| {
+                a.components()
+                    .count()
+                    .cmp(&b.components().count())
+                    .then_with(|| a.cmp(b))
+            })
+            .cloned()
+    };
+    let found = pick(&solutions).or_else(|| pick(&projects));
+    match found {
+        Some(path) => path
+            .strip_prefix(tree)
+            .map(Path::to_path_buf)
+            .map_err(|error| format!("project path not under tree: {error}")),
+        None => Err(
+            "argv template names {project} but no .sln/.slnx/.csproj/.vbproj found in tree"
+                .to_string(),
+        ),
+    }
+}
+
 /// Run one generic indexer under a deadline. Returns the
 /// produced index file and the binary as invoked.
 fn run_generic_indexer(
@@ -1465,10 +1565,20 @@ fn run_generic_indexer(
 ) -> Result<(PathBuf, String), String> {
     let binary = generic_binary(spec);
     let out = scratch.join("index.scip");
+    let project = if spec.args.iter().any(|arg| arg.contains("{project}")) {
+        Some(discover_project_file(tree)?)
+    } else {
+        None
+    };
     let substitute = |arg: &str| {
-        arg.replace("{tree}", &tree.display().to_string())
+        let replaced = arg
+            .replace("{tree}", &tree.display().to_string())
             .replace("{out}", &out.display().to_string())
-            .replace("{outdir}", &scratch.display().to_string())
+            .replace("{outdir}", &scratch.display().to_string());
+        match &project {
+            Some(path) => replaced.replace("{project}", &path.display().to_string()),
+            None => replaced,
+        }
     };
     let args: Vec<String> = spec.args.iter().map(|arg| substitute(arg)).collect();
     let (status, _, stderr) = run_bounded(&binary, &args, tree, deadline_secs)?;
@@ -2013,7 +2123,8 @@ mod tests {
                 "rust",
                 "typescript",
                 "python",
-                "dart"
+                "dart",
+                "dotnet"
             ]
         );
         let rust = registry.for_extension("rs").expect("rust routes .rs");
@@ -2037,6 +2148,13 @@ mod tests {
                 .as_deref(),
             Some("scip_dart")
         );
+        let dotnet = registry.for_extension("cs").expect("dotnet routes .cs");
+        assert_eq!(dotnet.kind, IndexerKind::Generic);
+        assert_eq!(dotnet.binary.as_deref(), Some("scip-dotnet"));
+        assert!(
+            dotnet.args.iter().any(|arg| arg == "{project}"),
+            "dotnet's argv names the discovered project file"
+        );
         assert_eq!(
             registry.for_extension("lua").expect("lua").kind,
             IndexerKind::Builtin
@@ -2045,6 +2163,43 @@ mod tests {
         let text = serde_json::to_string(&registry).expect("serialize");
         let back: IndexerRegistry = serde_json::from_str(&text).expect("parse");
         assert_eq!(registry, back);
+    }
+
+    #[test]
+    fn ok_project_discovery_prefers_shallowest_solution() {
+        let dir = std::env::temp_dir().join(format!("scip-fresh-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("App");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(nested.join("App.csproj"), "<Project/>").expect("write csproj");
+        // A project file alone is discovered, tree-relative.
+        assert_eq!(
+            discover_project_file(&dir).expect("discover csproj"),
+            Path::new("App").join("App.csproj")
+        );
+        // A solution outranks the project file.
+        std::fs::write(dir.join("Mini.sln"), "solution").expect("write sln");
+        assert_eq!(
+            discover_project_file(&dir).expect("discover sln"),
+            Path::new("Mini.sln")
+        );
+        // Build-output directories are skipped: a solution
+        // under obj/ does not shadow the real one.
+        let obj = dir.join("obj");
+        std::fs::create_dir_all(&obj).expect("mkdir obj");
+        std::fs::write(obj.join("Shadow.sln"), "shadow").expect("write shadow");
+        assert_eq!(
+            discover_project_file(&dir).expect("discover still sln"),
+            Path::new("Mini.sln")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // No project anywhere is a named failure, not a panic.
+        let empty =
+            std::env::temp_dir().join(format!("scip-fresh-project-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).expect("mkdir empty");
+        let error = discover_project_file(&empty).expect_err("no project must fail");
+        assert!(error.contains("no .sln"), "named failure: {error}");
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

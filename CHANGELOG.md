@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.3 — 2026-12-15
+
+Adoption completed: the .NET route joins the built-in
+registry — `scip-dotnet index {project} --output {out}`
+(scip-dotnet 0.2.16, Apache-2.0, NuGet tool on primo;
+targets net8.0, MSBuild located from the installed SDK 8.0
+alongside SDK 11). The generic runner gains the
+`{project}` argv placeholder: when a template names it,
+the runner discovers the tree's solution/project file at
+generation time (solutions outrank project files;
+shallowest, then lexicographic; bounded walk, VCS and
+build-output directories skipped) and fails by name when
+none exists. scip-php remains unregistered (advisory
+PKSA-tcfz-w4fm-hhk9 / CVE-2026-6409 on its protobuf pin;
+no compliant Packagist release). Tool surface unchanged
+(7 tools); the registry now lists 10 indexers.
+
 ## 0.2.2 — 2026-12-15
 
 Adoption (widened Owner ruling, same day): the Dart route
