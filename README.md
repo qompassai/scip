@@ -111,7 +111,10 @@ the TS/Python routes adopted 2026-12-15 on the Phase E
 census flag, Dart under the same day's widened adoption
 ruling, .NET once the runner learned the `{project}`
 placeholder: the solution/project path dotnet's `index`
-requires is discovered in the tree at generation time).
+requires is discovered in the tree at generation time); the Apex route
+(`scip-apex index . --output {out}`, a community indexer
+with no licence stated upstream) joined under the
+2026-12-15 coverage-completion ruling.
 scip-php is installed on primo but deliberately
 unregistered (its release pins an advisory-blocked
 protobuf range — see the 2026-12-15 adoption record).
@@ -133,6 +136,7 @@ template would need code.
 | Python | `scip-python` (PATH) | `SCIP_PYTHON_BIN` | Freshness-store generation only (0.2.1): a generic registry entry running `scip-python index --output {out}` (@sourcegraph/scip-python 0.6.8, Apache-2.0, npm; Pyright-based). Cross-references resolve best with the project's environment installed. Not part of the per-tree `scip_index` language set. |
 | Dart | `scip_dart` (PATH) | `SCIP_DART_BIN` | Freshness-store generation only (0.2.2): a generic registry entry running `scip_dart --output {out}` (scip_dart 1.7.0, Apache-2.0, pub global). The pub binstub needs a working `dart` on PATH (the estate SDK at `/opt/dart-sdk/bin`); pub-cache's bin dir must be on PATH or `SCIP_DART_BIN` set. Not part of the per-tree `scip_index` language set. |
 | .NET (C#) | `scip-dotnet` (PATH) | `SCIP_DOTNET_BIN` | Freshness-store generation only (0.2.3): a generic registry entry running `scip-dotnet index {project} --output {out}` (scip-dotnet 0.2.16, Apache-2.0, NuGet tool; targets net8.0 — MSBuild is located from the installed SDK 8.0 alongside SDK 11). `{project}` is discovered in the tree at generation time (solutions outrank project files; shallowest, then lexicographic; bounded walk skipping VCS/build-output dirs). Not part of the per-tree `scip_index` language set. |
+| Apex | `scip-apex` (PATH) | `SCIP_APEX_BIN` | Freshness-store generation only (0.2.5): a generic registry entry running `scip-apex index . --output {out}` (scip-apex v0.4.0, community indexer by octoberswimmer; no licence stated upstream, recorded as such). Indexes `.cls`/`.trigger` from the tree root (the SFDX shape). The binary offers no version flag, so no version probe is attempted; the emitted index self-reports the tool version. `.cls` also matches LaTeX class files, on which the indexer emits an empty (0-document) index, recorded as such. Not part of the per-tree `scip_index` language set. |
 
 Indexers run as bounded subprocesses: argv only (never a shell),
 stdout/stderr drained into bounded buffers, a hard deadline with

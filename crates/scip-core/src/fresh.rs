@@ -419,7 +419,12 @@ impl IndexerRegistry {
     /// `index` requires an explicit solution/project path, so
     /// the runner discovers it in the tree at generation time
     /// (solutions outrank project files; shallowest, then
-    /// lexicographic). scip-php remains deliberately NOT
+    /// lexicographic). The Apex route
+    /// (scip-apex, a community indexer with no licence stated
+    /// upstream) joined 2026-12-15 under the Owner's
+    /// coverage-completion ruling: `index` requires an explicit
+    /// source directory, so the entry indexes the tree root --
+    /// the shape Diver already used. scip-php remains deliberately NOT
     /// registered: its only Packagist release pins a protobuf
     /// range blocked by a live security advisory (see the
     /// adoption record, 2026-12-15).
@@ -535,6 +540,24 @@ impl IndexerRegistry {
                     ],
                     output: Some(OutputMode::File),
                     version_args: vec!["--version".to_string()],
+                },
+                IndexerSpec {
+                    name: "apex".to_string(),
+                    kind: IndexerKind::Generic,
+                    languages: vec!["apex".to_string()],
+                    extensions: vec!["cls".to_string(), "trigger".to_string()],
+                    binary: Some("scip-apex".to_string()),
+                    binary_env: Some("SCIP_APEX_BIN".to_string()),
+                    args: vec![
+                        "index".to_string(),
+                        ".".to_string(),
+                        "--output".to_string(),
+                        "{out}".to_string(),
+                    ],
+                    output: Some(OutputMode::File),
+                    // scip-apex offers no version flag or subcommand;
+                    // the index it emits self-reports the tool version.
+                    version_args: vec![],
                 },
             ],
         }
@@ -2734,7 +2757,8 @@ mod tests {
                 "typescript",
                 "python",
                 "dart",
-                "dotnet"
+                "dotnet",
+                "apex"
             ]
         );
         let rust = registry.for_extension("rs").expect("rust routes .rs");
@@ -2764,6 +2788,20 @@ mod tests {
         assert!(
             dotnet.args.iter().any(|arg| arg == "{project}"),
             "dotnet's argv names the discovered project file"
+        );
+        let apex = registry.for_extension("cls").expect("apex routes .cls");
+        assert_eq!(apex.kind, IndexerKind::Generic);
+        assert_eq!(apex.binary.as_deref(), Some("scip-apex"));
+        assert!(
+            apex.args.iter().any(|arg| arg == "."),
+            "apex's argv names the tree root as the source dir"
+        );
+        assert_eq!(
+            registry
+                .for_extension("trigger")
+                .expect("apex routes .trigger")
+                .name,
+            "apex"
         );
         assert_eq!(
             registry.for_extension("lua").expect("lua").kind,
