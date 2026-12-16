@@ -143,8 +143,8 @@ struct SearchParams {
 
 /// Clamp a caller's page size into the core's bounds.
 fn page_size(limit: Option<u64>) -> usize {
-    usize::try_from(limit.unwrap_or(scip_core::RESULT_LIMIT_DEFAULT as u64))
-        .unwrap_or(scip_core::RESULT_LIMIT_DEFAULT)
+    usize::try_from(limit.unwrap_or(scip_core::config::result_limit_default() as u64))
+        .unwrap_or(scip_core::config::result_limit_default())
         .clamp(1, scip_core::RESULT_LIMIT_MAX)
 }
 

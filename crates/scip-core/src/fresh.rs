@@ -568,6 +568,7 @@ impl IndexerRegistry {
     pub fn load(store_root: &Path) -> IndexerRegistry {
         let path = std::env::var_os(INDEXERS_ENV)
             .map(PathBuf::from)
+            .or_else(crate::config::indexers_file)
             .unwrap_or_else(|| store_root.join("indexers.json"));
         if let Ok(text) = std::fs::read_to_string(&path)
             && let Ok(registry) = serde_json::from_str::<IndexerRegistry>(&text)
@@ -906,11 +907,15 @@ pub struct FreshnessStatus {
 // Store paths and IO
 // ---------------------------------------------------------------------------
 
-/// The store root: `SCIP_INDEX_STORE` or
+/// The store root: `SCIP_INDEX_STORE`, else the config file's
+/// `store_root` (`$XDG_CONFIG_HOME/scip/scip.toml`), else
 /// `~/.local/share/scip-index-store`.
 pub fn store_root() -> PathBuf {
     if let Some(root) = std::env::var_os(STORE_ROOT_ENV) {
         return PathBuf::from(root);
+    }
+    if let Some(root) = crate::config::store_root() {
+        return root;
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod census;
+pub mod config;
 pub mod error;
 pub mod fresh;
 pub mod index;

@@ -10,6 +10,7 @@ readme = "../../README.md"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.9"
 thiserror = "2"
 # The structural census (tscensus) parses with tree-sitter;
 # the grammar crates are the estate's counting instrument,

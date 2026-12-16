@@ -111,15 +111,25 @@ impl IndexerPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/nonexistent"));
         let local_bin = home.join(".local").join("bin");
-        let pick = |key: &str, default: PathBuf| {
-            std::env::var_os(key).map(PathBuf::from).unwrap_or(default)
+        // Precedence per path: env var > config file
+        // (`$XDG_CONFIG_HOME/scip/scip.toml`, `[indexers]`) >
+        // the installed default below.
+        let pick = |key: &str, name: &str, default: PathBuf| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .or_else(|| crate::config::indexer_path(name))
+                .unwrap_or(default)
         };
         IndexerPaths {
-            lua: pick("SCIP_LUA_BIN", PathBuf::from("/opt/lua-scip/bin/scip-lua")),
-            go: pick("SCIP_GO_BIN", local_bin.join("scip-go")),
-            ruby: pick("SCIP_RUBY_BIN", local_bin.join("scip-ruby")),
-            clang: pick("SCIP_CLANG_BIN", local_bin.join("scip-clang")),
-            java: pick("SCIP_JAVA_BIN", local_bin.join("scip-java")),
+            lua: pick(
+                "SCIP_LUA_BIN",
+                "lua",
+                PathBuf::from("/opt/lua-scip/bin/scip-lua"),
+            ),
+            go: pick("SCIP_GO_BIN", "go", local_bin.join("scip-go")),
+            ruby: pick("SCIP_RUBY_BIN", "ruby", local_bin.join("scip-ruby")),
+            clang: pick("SCIP_CLANG_BIN", "clang", local_bin.join("scip-clang")),
+            java: pick("SCIP_JAVA_BIN", "java", local_bin.join("scip-java")),
         }
     }
 
